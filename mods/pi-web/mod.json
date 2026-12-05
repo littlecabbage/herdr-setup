@@ -1,0 +1,25 @@
+{
+  "version": "0.1.0",
+  "place": "none",
+  "title": "Pi Web",
+  "palette": [
+    {
+      "title": "Pi Web: open this terminal's session",
+      "command": "pi-web.open",
+      "words": "pi web browser session open",
+      "group": "Pi"
+    },
+    {
+      "title": "Pi Web: start server",
+      "command": "pi-web.start",
+      "words": "pi web server start launch",
+      "group": "Pi"
+    },
+    {
+      "title": "Pi Web: settings",
+      "command": "pi-web.settings",
+      "words": "pi web settings endpoint remote machine",
+      "group": "Pi"
+    }
+  ]
+}

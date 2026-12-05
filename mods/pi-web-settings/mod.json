@@ -1,0 +1,6 @@
+{
+  "version": "0.1.0",
+  "place": "none",
+  "title": "Pi Web settings",
+  "overlay": { "kind": "dialog", "width": 640, "height": 600 }
+}
