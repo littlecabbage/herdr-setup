@@ -15,7 +15,7 @@ function remaining(w) {
 function clock(seconds) {
   const d = new Date(seconds * 1000);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 async function loadUsage() {
