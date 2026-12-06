@@ -29,10 +29,12 @@ async function loadUsage() {
   const j = await r.json();
   const primary = j.rate_limit?.primary_window;
   const secondary = j.rate_limit?.secondary_window;
-  const now = Date.now() / 1000;
-  // "Next refresh": the window that resets soonest.
-  const resets = [primary?.reset_at, secondary?.reset_at].filter((s) => s > now);
-  return { week: remaining(secondary), five: remaining(primary), resetAt: resets.length ? Math.min(...resets) : null };
+  return {
+    week: remaining(secondary),
+    five: remaining(primary),
+    weekReset: secondary?.reset_at ?? null,
+    fiveReset: primary?.reset_at ?? null,
+  };
 }
 
 function formatShortcut(keys, mac) {
@@ -106,14 +108,14 @@ export default class WorkspaceStatus extends View {
   usage(t) {
     const u = this.quota;
     const left = (p) => (p == null ? t.dim : p <= 10 ? t.blocked : p <= 30 ? t.working : t.foreground);
-    const part = (label, p) => h_flex().gap(4).items_center()
+    const part = (label, p, reset) => h_flex().gap(4).items_center()
       .child(div().text_color(t.dim).child(label))
-      .child(div().text_color(left(p)).child(p == null ? "—" : `${p}%`));
+      .child(div().text_color(left(p)).child(p == null ? "—" : `${p}%`))
+      .when(Boolean(reset), (el) => el.child(div().text_color(t.dim).child(`(${clock(reset)})`)));
     return h_flex().gap(6).items_center()
       .child(div().text_color(t.dim).child("OpenAI"))
-      .child(part("7d", u?.week))
-      .child(part("5h", u?.five))
-      .when(Boolean(u?.resetAt), (el) => el.child(div().text_color(t.dim).child(`(${clock(u.resetAt)})`)));
+      .child(part("7d", u?.week, u?.weekReset))
+      .child(part("5h", u?.five, u?.fiveReset));
   }
 
   // The palette key as actually bound, not a hardcoded one; without a
