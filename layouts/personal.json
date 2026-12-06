@@ -169,10 +169,29 @@
         },
         {
           "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "workspace-status"
-          },
+          "type": "row",
+          "children": [
+            {
+              "id": "workspace-status",
+              "type": "block",
+              "content": {
+                "mod": "workspace-status"
+              },
+              "size": {
+                "weight": 1
+              }
+            },
+            {
+              "id": "codex-usage",
+              "type": "block",
+              "content": {
+                "mod": "codex-usage"
+              },
+              "size": {
+                "px": 200
+              }
+            }
+          ],
           "size": {
             "px": 28
           }
