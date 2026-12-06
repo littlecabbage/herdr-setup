@@ -107,13 +107,14 @@ export default class WorkspaceStatus extends View {
 
   usage(t) {
     const u = this.quota;
-    const left = (p) => (p == null ? t.dim : p <= 10 ? t.blocked : p <= 30 ? t.working : t.foreground);
+    // Same palette as the bar's own items: muted text, dim labels, color only for a warning.
+    const left = (p) => (p == null ? t.dim : p <= 10 ? t.blocked : p <= 30 ? t.working : t.muted);
     const part = (label, p, reset) => h_flex().gap(4).items_center()
       .child(div().text_color(t.dim).child(label))
       .child(div().text_color(left(p)).child(p == null ? "—" : `${p}%`))
       .when(Boolean(reset), (el) => el.child(div().text_color(t.dim).child(`(${clock(reset)})`)));
     return h_flex().gap(6).items_center()
-      .child(div().text_color(t.dim).child("OpenAI"))
+      .child(div().text_color(t.muted).child("OpenAI"))
       .child(part("7d", u?.week, u?.weekReset))
       .child(part("5h", u?.five, u?.fiveReset));
   }
