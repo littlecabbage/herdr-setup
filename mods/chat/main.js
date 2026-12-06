@@ -704,7 +704,9 @@ export default class HerdrChat extends View {
       const registries = new Map(); // chat → its registry entry, read once per sweep
       const toEnd = new Map(); // terminal → why it goes
       for (const t of terminals()) {
-        const chat = t.labels?.["herdr-chat.chat"];
+        // This layout and registry describe this machine only.
+        if (t.address.includes("/")) continue;
+        const chat = t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"];
         if (t.state !== "live" || !chat) continue;
         // A sub-agent (a parent, or the launcher's role=subagent) has no pane by design and is its parent's.
         if (runsHost(t) && (t.parent || t.labels?.["herdr-chat.role"] !== "host")) continue;

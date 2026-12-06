@@ -20,7 +20,7 @@ import * as fs from "fs/promises";
 function chatOf(p) {
   if (p?.tab !== "pane") return null;
   const t = terminals().find((x) => x.address === p.target?.terminal);
-  const chat = t?.labels?.["herdr-chat.chat"];
+  const chat = t?.labels?.["herdr-chat.local-chat"] ?? t?.labels?.["herdr-chat.chat"];
   return chat && t.state === "live" ? { chat, address: t.address, provider: t.labels["herdr-chat.provider"] ?? null } : null;
 }
 
@@ -32,7 +32,7 @@ const agentOf = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app,
 /** Why a terminal can't continue as a chat (null: it can; `note`: shown disabled with it). A copy of new-chat's. */
 export function cantContinue(t) {
   if (!t || t.state !== "live") return { why: "not live" };
-  if (t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
+  if (t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
   if (!agentOf(t)) return { why: "not an agent's TUI" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);

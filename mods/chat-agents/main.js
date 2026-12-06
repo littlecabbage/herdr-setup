@@ -16,7 +16,7 @@ let shown = null; // the chat dialog this list opened last
 
 export function openChatPeek(addr) {
   const t = terminals().find((x) => x.address === addr);
-  const chat = t?.labels?.["herdr-chat.chat"];
+  const chat = t?.labels?.["herdr-chat.local-chat"] ?? t?.labels?.["herdr-chat.chat"];
   if (!chat) return false;
   run("overlay.close", { id: "terminal-peek" }); // a Rust peek open meanwhile
   if (shown) closeOverlay(shown);

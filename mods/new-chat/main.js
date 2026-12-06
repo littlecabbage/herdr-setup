@@ -129,7 +129,7 @@ export function agentOf(t) {
  */
 export function cantContinue(t) {
   if (!t || t.state !== "live") return { why: "not live" };
-  if (t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
+  if (t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
   if (!agentOf(t)) return { why: "not an agent's TUI" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);
