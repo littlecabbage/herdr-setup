@@ -69,7 +69,7 @@ export function runsHost(t) {
 // starting or refusing) is not it. new-chat/update.js pairs them the same way.
 export function registeredHost(entry) {
   const a = entry?.terminal;
-  return (a && terminals().find((t) => t.address === a && t.state === "live" && runsHost(t) && (t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"]) === entry.chat)) || null;
+  return (a && terminals().find((t) => t.address === a && t.state === "live" && runsHost(t) && t.labels?.["herdr-chat.chat"] === entry.chat)) || null;
 }
 
 // hc run's error, for the person. The host starts as /usr/bin/env, which is
@@ -282,14 +282,13 @@ export class Connection {
     if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
     const session = this.o.session ?? entry?.sessionFile ?? null;
     const args = [
-      // Use a local main-host key: unpatched peers sweep the public chat label
-      // against their own layout. The registry and this label identify it, and
+      // No --name: the registry and the herdr-chat.chat label identify it, and
       // Herdr's toasts then show the title the host sets (OSC 0). No herdr.*
       // labels yet: the app would adopt it as a visible pane. The chat adds
       // its pane, hidden, to the layout document, then labels it (main.js
       // keepHostHidden). --keep: the core keeps it, as adoption would.
       "run", "--bg", "--json", "--keep", "--no-parent", "--cwd", this.o.cwd,
-      "--label", `herdr-chat.local-chat=${this.o.chat}`, "--label", "herdr-chat.role=host",
+      "--label", `herdr-chat.chat=${this.o.chat}`, "--label", "herdr-chat.role=host",
       "--", ...hostArgv(cfg, host, Object.entries(env).map(([k, v]) => `${k}=${v}`)), "serve", "--chat", this.o.chat, "--cwd", this.o.cwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
       ...(session ? ["--session", session] : []),
       // A Pi TUI this chat takes over: the host waits for its pid, then uses its model and

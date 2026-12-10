@@ -2,8 +2,8 @@
 // copied at install time) with two items on top for a terminal that is a
 // sub-agent's chat host (labeled herdr-chat.chat by bin/herdr-chat-subagent): Open
 // as chat (the chat dialog, in place of the Rust peek that shows its
-// transcript) and Open as a chat tab. For an agent's TUI (Pi, Claude Code or
-// Codex, idle or done), a sub-agent or a top-level TUI in its own pane:
+// transcript) and Open as a chat tab. For an agent's TUI (Pi, Claude Code,
+// Codex or Antigravity, idle or done), a sub-agent or a top-level TUI in its own pane:
 // Continue as chat, which hands it over to a chat on its session (new-chat's
 // continueAsChat, run by the layout's always-shown new-chat copy, since this
 // menu closes first); disabled, with "Wait for the run to end", while it works,
@@ -16,24 +16,30 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, closeOverlay, nextCommand, openOverlay, props, readTextFile, run, terminals, theme } from "herdr";
 import * as fs from "fs/promises";
+import os from "os";
 
 function chatOf(p) {
   if (p?.tab !== "pane") return null;
   const t = terminals().find((x) => x.address === p.target?.terminal);
-  const chat = t?.labels?.["herdr-chat.local-chat"] ?? t?.labels?.["herdr-chat.chat"];
+  const chat = t?.labels?.["herdr-chat.chat"];
   return chat && t.state === "live" ? { chat, address: t.address, provider: t.labels["herdr-chat.provider"] ?? null } : null;
 }
 
+// Windows (as new-chat's WIN).
+const WIN = ["windows", "win32"].includes(os.platform());
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
-// Herdr's names for the agents (its status reports Claude Code as claude-code) → ours. A copy of new-chat's.
-const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex" };
+// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity) → ours.
+// A copy of new-chat's.
+const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy" };
 const agentOf = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent].map((a) => HERDR_AGENTS[a]).find(Boolean) ?? null;
 
 /** Why a terminal can't continue as a chat (null: it can; `note`: shown disabled with it). A copy of new-chat's. */
 export function cantContinue(t) {
   if (!t || t.state !== "live") return { why: "not live" };
-  if (t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
+  if (t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
   if (!agentOf(t)) return { why: "not an agent's TUI" };
+  // Antigravity's conversation is the file its TUI has open, which Windows doesn't list (host/providers/agy/tui.ts).
+  if (agentOf(t) === "agy" && WIN) return { why: "Antigravity can't continue as a chat on Windows: use /resume in a new Antigravity chat.", note: "Not on Windows" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);
   if (machine) return { why: `This agent runs on ${machine}: chats run on this computer only.`, note: `On ${machine}` };

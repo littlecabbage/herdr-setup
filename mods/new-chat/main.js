@@ -106,11 +106,10 @@ const term = (addr) => terminals().find((t) => t.address === addr);
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
 const NAMES = Object.fromEntries(CHOICES.map((c) => [c.id, c.label]));
 
-// Herdr's names for the agents a TUI can continue as a chat (its status reports Claude Code as claude-code) → ours.
-// Kept the same as chat-menu's copy. Antigravity isn't one: its chat can't take over a running TUI.
-const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex" };
-// knownAgents() keys → our ids, for the launcher's installed check (every agent of CHOICES).
-const KNOWN_AGENTS = { ...HERDR_AGENTS, agy: "agy", antigravity: "agy" };
+// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity) → ours:
+// every agent of CHOICES, for the launcher's installed check (knownAgents() keys) and for Continue as chat (a TUI's
+// agent). Kept the same as chat-menu's copy.
+const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy" };
 
 /** The agent a terminal runs, as Herdr reports it (an id of CHOICES), else null. */
 export function agentOf(t) {
@@ -120,7 +119,7 @@ export function agentOf(t) {
 
 /**
  * Why a terminal can't continue as a chat (null: it can): a live agent TUI
- * (Pi, Claude Code, Codex) of this computer's, idle or done. `why` says why
+ * (Pi, Claude Code, Codex, Antigravity) of this computer's, idle or done. `why` says why
  * not; `note`, when set, is an agent's TUI that can't continue now (another
  * machine's, or while it works): chat-menu shows the item disabled with it,
  * and `why` is the sentence to show. Which session it has open is the host's
@@ -129,8 +128,10 @@ export function agentOf(t) {
  */
 export function cantContinue(t) {
   if (!t || t.state !== "live") return { why: "not live" };
-  if (t.labels?.["herdr-chat.local-chat"] ?? t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
+  if (t.labels?.["herdr-chat.chat"]) return { why: "already a chat" };
   if (!agentOf(t)) return { why: "not an agent's TUI" };
+  // Antigravity's conversation is the file its TUI has open, which Windows doesn't list (host/providers/agy/tui.ts).
+  if (agentOf(t) === "agy" && WIN) return { why: "Antigravity can't continue as a chat on Windows: use /resume in a new Antigravity chat.", note: "Not on Windows" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);
   if (machine) return { why: `This agent runs on ${machine}: chats run on this computer only.`, note: `On ${machine}` };
@@ -369,7 +370,7 @@ export default class NewChat extends View {
       try {
         const known = await knownAgents();
         this.installed = Object.fromEntries(CHOICES.filter((c) => !c.isTerminal)
-          .map((c) => [c.id, known.find((a) => KNOWN_AGENTS[a.key] === c.id)?.installed !== false]));
+          .map((c) => [c.id, known.find((a) => HERDR_AGENTS[a.key] === c.id)?.installed !== false]));
         setShared(INSTALLED_CACHE, this.installed);
       } catch {}
       cx.notify();
