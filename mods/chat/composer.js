@@ -16,7 +16,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
-import { alpha, baseName, fileChip, icon, thumbnail } from "./util.js";
+import { alpha, baseName, fileChip, icon, spinner, thumbnail } from "./util.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { PLATFORM } from "./platform.js";
@@ -84,7 +84,8 @@ export class Composer {
     this.onRemoveChip = onRemoveChip;
     this.value = "";
     this.cursor = 0; // where the last edit ended: the state has no getter for it
-    this.chips = []; // {path, size, label, pending}: `size` as the host reads it (protocol.md v3.7), else null
+    this.chips = []; // {path (null: a paste still being saved), size, label, pending}: `size` as the host reads it (protocol.md v3.7), else null
+    this.drawn = []; // debug only: what each chip was last drawn as ("spinner", "thumbnail", "file"): the dump's chipsDrawn
     this.menu = null; // {kind: "slash"|"files", query, items, sel, start}
     this.history = null; // {list, i, text}
     this.focused = false;
@@ -190,9 +191,10 @@ export class Composer {
     this.menu = null;
   }
 
-  // `pending`: a dropped file the host is still copying (main.js attachImage); it gets the thumbnail's box.
-  addChip(path, { pending = false, size = null } = {}) {
-    const chip = { path, size, label: baseName(path), pending };
+  // `pending`: an image the host is still saving (main.js attachImage, pasteImage); it gets the thumbnail's
+  // box with a spinner. A pasted one has no file yet (`path` null) until the host answers.
+  addChip(path, { pending = false, size = null, label = null } = {}) {
+    const chip = { path, size, label: label ?? baseName(path), pending };
     this.chips.push(chip);
     return chip;
   }
@@ -275,15 +277,17 @@ export class Composer {
   // footer row `c.footer` (model, thinking, context; statuses, ⋯) and the
   // send / stop button. `c` is the view's render context (cards.js).
   view(t, c) {
+    this.drawn = [];
     const chips = this.chips.map((ch, i) => {
       const x = div().id(`chip-x-${i}`).cursor_pointer().rounded(4).hover((s) => s.text_color(t.foreground).bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeChip(i); cx.notify(); }).child(icon("x", 11));
       const thumb = ch.pending
         ? h_flex().id(`chip-${i}`).flex_none().rounded(10).border_1().border_color(t.border)
-          .child(h_flex().w(THUMB.w).h(THUMB.h).items_center().justify_center().text_color(t.muted).child(icon("image", 16)))
+          .child(h_flex().w(THUMB.w).h(THUMB.h).items_center().justify_center().child(spinner(16, t.muted)))
         : thumbnail(`chip-${i}`, ch, THUMB.w, THUMB.h, c);
+      this.drawn.push(ch.pending ? "spinner" : thumb ? "thumbnail" : "file");
       if (thumb) {
-        return div().relative().flex_none().child(thumb.tooltip(ch.label))
+        return div().relative().flex_none().child(thumb.tooltip(ch.pending ? "Attaching…" : ch.label))
           .child(x.absolute().top(4).right(4).p(1).bg(t.raised).border_1().border_color(t.border).text_color(t.muted));
       }
       return fileChip(`chip-${i}`, ch.label, t).pr(6).bg(t.raised).child(x);

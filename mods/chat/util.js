@@ -16,10 +16,10 @@ export const spinner = (size = 12, color) => {
   return color ? s.text_color(color) : s;
 };
 // An agent's mark: Herdr's program icons (copied into icons/providers/).
-// Pi's is one color (tinted like text); the others keep their colors.
+// Pi's, omp's and Devin's are one color (tinted like text); the others keep their colors.
 const FULL_COLOR = new Set(["claude", "codex", "agy"]);
 // The agents a chat can run (host/providers/index.ts has the same ids): name and icon.
-export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity" }; // until the host says (state.providerName)
+export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity", omp: "omp", devin: "Devin" }; // until the host says (state.providerName)
 export const PROVIDERS = Object.keys(PROVIDER_NAMES);
 // A chat opened with no agent named (a layout block `{mod: "chat"}`) and no registry entry.
 export const DEFAULT_PROVIDER = "pi";
@@ -157,6 +157,17 @@ export function relTime(ts, now = Date.now()) {
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${hm}`;
 }
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+// When a usage limit starts over: "14:32" today, "Fri 10:00" in the next six days, else "3 Dec 10:00"
+// (a time already past included: a weekday would read as the next one).
+export function resetTime(ts, now = Date.now()) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === new Date(now).toDateString()) return hm;
+  return ts > now && ts - now < 6 * 86400000 ? `${DAYS[d.getDay()]} ${hm}` : `${d.getDate()} ${MONTHS[d.getMonth()]} ${hm}`;
+}
 
 export function absTime(ts) {
   if (!ts) return "";
@@ -231,12 +242,6 @@ export function shortPath(p, cwd) {
   if (!p) return "";
   const rest = cwd ? under(p, cwd) : null;
   return rest ? rest : p;
-}
-
-// `<hc from="t7 name">text</hc>` → {from, text} (hc send's envelope).
-export function unwrapHc(text) {
-  const m = /^\s*<hc from="([^"]*)"[^>]*>([\s\S]*?)<\/hc>\s*$/.exec(text ?? "");
-  return m ? { from: m[1], text: m[2] } : { from: null, text: text ?? "" };
 }
 
 // The skills a user message ran, in order (a host before v3.8 sends one, as `skill`).

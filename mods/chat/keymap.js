@@ -17,7 +17,7 @@
 
 import { appHome, exec, watchFolder } from "herdr";
 import { bindComposerKeys } from "./composer.js";
-import { bindCodeKeys } from "./codeview.js";
+import { bindSelectKeys } from "./selection.js";
 import { bindShortcuts } from "./shortcuts.js";
 import { PLATFORM } from "./platform.js";
 
@@ -31,7 +31,7 @@ let home = null; // Promise of the app's folder as the watcher reports paths in 
 function install(cx) {
   bindComposerKeys(cx);
   bindShortcuts(cx);
-  bindCodeKeys(cx);
+  bindSelectKeys(cx);
 }
 
 // Each watching chat sees the write; the installs are no chat's, so one that

@@ -2,10 +2,11 @@
 // from the host's snapshot and patch records (protocol.md "Records").
 
 import { typedText } from "./util.js";
+import { applyDelta } from "./delta.js";
 
 export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
-  model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null,
+  model: null, thinking: null, plan: null, usage: null, limits: null, queue: { steering: [], followUp: [] }, dialog: null,
   dialogsPending: 0, statuses: [], widgets: [], title: null, editorText: null, commands: [],
 };
 
@@ -60,7 +61,10 @@ export class Store {
     }
     for (const it of rec.upsert ?? []) {
       const i = this.index.get(it.id);
-      if (i === undefined) {
+      if (it.d === 1) {
+        if (i === undefined) return false; // a delta for an item we lack: resync
+        this.items[i] = applyDelta(this.items[i], it);
+      } else if (i === undefined) {
         this.index.set(it.id, this.items.length);
         this.items.push(it);
       } else this.items[i] = it;

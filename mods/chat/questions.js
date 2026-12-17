@@ -9,6 +9,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { alpha, icon } from "./util.js";
+import { prose } from "./rich.js";
 import { SPACE } from "./space.js";
 
 export class QuestionsForm {
@@ -209,18 +210,20 @@ export class QuestionsForm {
     return ["↑↓ move", q.multiSelect && "Space ticks", enter, n > 1 ? `1–${n} choose` : n === 1 && "1 chooses", "Esc cancels"].filter(Boolean).join(" · ");
   }
 
-  view(t, answer) {
+  // `id`: the dialog's, so a new card's questions start scrolled to the top. `scroll`: the list's
+  // ScrollHandle (null before Herdr 0.1.15): its direct children are the questions.
+  view(t, answer, c, id, scroll) {
     const qs = this.questions;
     const ready = this.answers() != null;
     const blocks = qs.map((q, qi) => {
       const set = this.picked.get(q.id);
       const current = qi === this.cur.q && qs.length > 1;
       const lit = (i) => qi === this.cur.q && i === this.cur.i;
-      return v_flex().gap(6)
+      return v_flex().flex_none().gap(6)
         .child(h_flex().gap(8).items_center()
           .when(Boolean(q.header), (e) => e.child(div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(10.5)
             .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(q.header)))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(q.question))
+          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`dlg-question-${q.id}`, q.question || " ", c?.openLink)))
           .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
         .child(v_flex().gap(4).children((q.options ?? []).map((o, i) => {
           const on = set.has(o.label);
@@ -249,8 +252,9 @@ export class QuestionsForm {
             .bg(t.background).text_size(12.5))));
     });
     return [
-      v_flex().gap(SPACE.block).children(blocks),
-      h_flex().gap(10).items_center()
+      // The questions scroll when they don't fit the chat; Submit stays under them.
+      v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks),
+      h_flex().flex_none().gap(10).items_center()
         .child(h_flex().id("dlg-submit").h(30).px(14).items_center().rounded(10).cursor_pointer()
           .bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.dim).text_size(12.5).font_medium()
           .hover((s) => s.opacity(0.88)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })

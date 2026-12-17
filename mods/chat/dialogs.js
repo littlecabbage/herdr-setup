@@ -4,11 +4,12 @@
 // first arrives (not in render): `DialogCard.sync` from the record handler.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import * as base from "gpui-base"; // ScrollHandle: Herdr 0.1.15+, so looked up, not imported
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
 import { commandLine, toolIcon, toolTitle } from "./cards.js";
-import { diffView } from "./rich.js";
+import { diffView, prose } from "./rich.js";
 import { QuestionsForm } from "./questions.js";
 
 export class DialogCard {
@@ -20,6 +21,15 @@ export class DialogCard {
     this.form = null;
     this.textDialog = false;
     this.sel = 0;
+    this.scroll = null; // the list's ScrollHandle (select options, questions), when Herdr has one
+  }
+
+  // After a key moved the highlight (main.js): scroll the list so its row, or its question, is on
+  // screen. A click doesn't: the user already scrolled to what they clicked.
+  reveal() {
+    if (!this.scroll) return;
+    if (this.form) this.scroll.scroll_to_item(this.form.cur.q);
+    else this.scroll.scroll_to_item(this.sel);
   }
 
   // Called with the current dialog whenever state changes (task/event context).
@@ -30,6 +40,8 @@ export class DialogCard {
     this.field = null;
     this.form?.release();
     this.form = null;
+    this.scroll?.release();
+    this.scroll = dialog?.method === "select" || dialog?.method === "questions" ? base.ScrollHandle?.new() ?? null : null;
     this.id = dialog?.id ?? null;
     this.sel = 0;
     this.commandShown = null;
@@ -81,14 +93,16 @@ export class DialogCard {
       .hover((s) => s.opacity(0.88)).on_click(fn).child(label);
     let body;
     if (d.method === "permission") return this.permissionView(d, pending, t, answer, c, btn);
-    if (d.method === "questions") return this.frame(d, pending, t, answer, "help", "cancel").children(this.form.view(t, answer));
+    if (d.method === "questions") return this.frame(d, pending, t, answer, "help", "cancel").children(this.form.view(t, answer, c, d.id, this.scroll));
     if (d.method === "select") {
-      body = v_flex().gap(4).children((d.options ?? []).map((o, i) => h_flex().id(`dlg-opt-${i}`).min_h(30).px(10).py(5).gap(8).items_center()
+      // The options scroll when they don't fit the chat; the hint stays under them.
+      const options = v_flex().id(`dlg-options-${d.id}`).min_h(0).overflow_y_scroll().when(Boolean(this.scroll), (e) => e.track_scroll(this.scroll)).gap(4).children((d.options ?? []).map((o, i) => h_flex().id(`dlg-opt-${i}`).flex_none().min_h(30).px(10).py(5).gap(8).items_center()
         .rounded(7).border_1().border_color(i === this.sel ? t.accent : t.border).bg(t.background).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => answer("value", o, cx))
         .child(div().flex_none().w(16).text_size(11).text_color(t.dim).child(i < 9 ? String(i + 1) : ""))
-        .child(div().flex_1().text_size(12.5).text_color(t.foreground).child(o))))
-        .child(div().text_size(11).text_color(t.dim).child("↑↓ choose · Enter pick (with the composer empty)"));
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(o))));
+      body = v_flex().min_h(0).gap(4).child(options)
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("↑↓ choose · Enter pick (with the composer empty)"));
     } else if (d.method === "confirm") {
       body = h_flex().gap(8).child(btn("dlg-yes", "Yes", this.sel === 0, (_e, cx) => answer("confirm", true, cx)))
         .child(btn("dlg-no", "No", this.sel === 1, (_e, cx) => answer("confirm", false, cx)))
@@ -111,8 +125,8 @@ export class DialogCard {
     // own options.
     const [head, ...rest] = String(d.title ?? "").split("\n");
     const more = rest.join("\n").trim();
-    return v_flex().gap(8).p(12).rounded(10).border_1().border_color(t.blocked).bg(t.popover)
-      .child(h_flex().gap(8).items_center()
+    return v_flex().min_h(0).gap(8).p(12).rounded(10).border_1().border_color(t.blocked).bg(t.popover)
+      .child(h_flex().flex_none().gap(8).items_center()
         .child(icon("alert", 13).text_color(t.blocked))
         .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).truncate().child(head))
         .when(pending > 1, (e) => e.child(div().text_size(11).text_color(t.dim).child(`${pending - 1} more waiting`)))
@@ -121,14 +135,14 @@ export class DialogCard {
           .on_click((_e, cx) => answer("cancel", null, cx)).child("Esc")))
       .when(Boolean(more), (e) => e.child(div().id(`dlg-more-${d.id}`).max_h(240).overflow_y_scroll().px(10).py(6).rounded(8).bg(t.background)
         .font_family(c.mono).text_size(11.5).text_color(t.muted).child(more)))
-      .when(Boolean(d.message), (e) => e.child(div().id(`dlg-message-${d.id}`).max_h(160).overflow_y_scroll().text_size(12.5).text_color(t.muted).child(d.message)))
+      .when(Boolean(d.message), (e) => e.child(div().id(`dlg-message-${d.id}`).max_h(160).overflow_y_scroll().text_size(12.5).text_color(t.muted).child(prose(`dlg-message-md-${d.id}`, d.message, c.openLink))))
       .child(body);
   }
 
   frame(d, pending, t, answer, iconName, cancelLabel) {
     const left = d.timeoutAt ? Math.max(0, Math.round((d.timeoutAt - Date.now()) / 1000)) : null;
-    return v_flex().gap(SPACE.block).p(12).rounded(14).border_1().border_color(alpha(t.blocked, 0.7)).bg(t.popover).shadow_md()
-      .child(h_flex().gap(8).items_center()
+    return v_flex().min_h(0).gap(SPACE.block).p(12).rounded(14).border_1().border_color(alpha(t.blocked, 0.7)).bg(t.popover).shadow_md()
+      .child(h_flex().flex_none().gap(8).items_center()
         .child(icon(iconName, 14).text_color(t.blocked))
         .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(d.title || "The agent asks"))
         .when(pending > 1, (e) => e.child(div().text_size(11).text_color(t.dim).child(`${pending - 1} more waiting`)))
@@ -184,8 +198,8 @@ export class DialogCard {
       .children(diff ? [diff] : [])
       // A plan to approve (Claude's ExitPlanMode) is markdown: render it as such, scrolling when long.
       .when(Boolean(d.message), (e) => e.child(/\n|^#|\*\*/.test(d.message)
-        ? div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).child(TextView.markdown(`dlg-md-${d.id}`, d.message))
-        : div().text_size(12.5).text_color(t.muted).child(d.message)))
+        ? div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).child(prose(`dlg-md-${d.id}`, d.message, c.openLink))
+        : div().text_size(12.5).text_color(t.muted).child(prose(`dlg-md-${d.id}`, d.message, c.openLink))))
       .children(args ? [args] : [])
       .child(h_flex().gap(8).flex_wrap().children(choices.map(button)))
       .children(wrap ? [wrap] : [])

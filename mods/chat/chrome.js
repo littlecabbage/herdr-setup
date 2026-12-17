@@ -1,22 +1,52 @@
 // What sits around the composer (visual-v2.md §1, §4): the footer row's
-// controls (model and thinking chips, the context meter, extension status
-// chips with their "+N" popover), the widget trays, the queue
+// controls (model and thinking chips, the context meter, the usage limits,
+// extension status chips with their "+N" popover), the widget trays, the queue
 // lanes, the plan strip, and the empty state's title.
 // Extension-agnostic: statuses and widgets are shown by key, as sent.
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover } from "gpui-base";
-import { MOD, alpha, count, icon, money, providerIcon, spans, spansText, unwrapHc } from "./util.js";
+import { MOD, alpha, count, icon, money, providerIcon, resetTime, spans, spansText } from "./util.js";
 import { withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
 
 const STATUS_MAX = 28;
-const STATUS_W = (text) => Math.min(STATUS_MAX, [...text].length) * 6.3 + 18;
+// A text chip's width estimate (px), its text cut at `max` characters.
+const chipW = (text, max = Infinity) => Math.min(max, [...text].length) * 6.3 + 18;
+// How used a window is (the context, a usage limit): red past 90 %, amber past 75 %, else `base`.
+const usageColor = (pct, t, base) => (pct > 90 ? t.ansi1 : pct > 75 ? t.blocked : base);
+
+// The footer's reserve right of its left-hand chips (the gap before the send button): the limits
+// and the statuses both fit inside what it leaves.
+const FOOTER_RESERVE = 40;
+
+// The usage limits that fit in `room` px: two ("5h 12% · week 57%"), the first and the most used
+// one (the first two when the most used is among them, so a third window at 95 % is never hidden
+// behind two calm ones), else the most used alone, else none.
+// {shown, text, w} or null.
+function fitLimits(limits, room) {
+  if (!limits.length) return null;
+  const most = limits.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a));
+  const two = limits.slice(0, 2).includes(most) ? limits.slice(0, 2) : [limits[0], most];
+  for (const shown of [two, [most]]) {
+    const text = shown.map((l) => `${l.label} ${Math.round(l.usedPercent)}%`).join(" · ");
+    const w = chipW(text);
+    if (w <= room) return { shown, text, w };
+  }
+  return null;
+}
+
+// The limits chip's tooltip: where the numbers come from (the agent that reported them), then
+// each window with how used it is and when it starts over.
+//   "Usage limits from Claude Code · 5h: 12% used, resets 14:32 · week: 57% used, resets Fri 10:00"
+function limitsTip(limits, agent, now) {
+  const rows = limits.map((l) => `${l.label}: ${Math.round(l.usedPercent)}% used${l.resetsAt ? `, resets ${resetTime(l.resetsAt, now)}` : ""}`);
+  return [`Usage limits from ${agent}`, ...rows].join(" · ");
+}
 
 function ring(pct, t) {
   const p = Math.max(0, Math.min(100, Math.round((pct ?? 0) / 5) * 5));
-  const color = pct > 90 ? t.ansi1 : pct > 75 ? t.blocked : t.muted;
-  return svg(`mods/${MOD}/icons/ring/${p}.svg`).size(14).flex_none().text_color(color);
+  return svg(`mods/${MOD}/icons/ring/${p}.svg`).size(14).flex_none().text_color(usageColor(pct, t, t.muted));
 }
 
 function chipEl(id, t, { tip, onClick, active } = {}) {
@@ -38,6 +68,9 @@ function surface(t) {
 //   xs (< 200 px, a ~240 px column): icons only (labels in the tooltips), every status in "+N";
 //   sm (< 300 px): the model's short name, the level, a mode icon, no chevrons, every status in "+N";
 //   md (< 520 px): shorter names, no cost; statuses as they fit;  full: everything.
+// As the footer narrows, the usage limits go first (two windows, then the most used one, then
+// none: fitLimits), then the cost (md), and the context meter last (a bare ring from sm). Extension
+// statuses take what's left after all of them, the rest in "+N".
 export function footerTier(width) {
   return width < 200 ? "xs" : width < 300 ? "sm" : width < 520 ? "md" : "full";
 }
@@ -78,27 +111,45 @@ export function footerControls(v, t, { width }) {
     drawn.push("permission");
   }
   const u = s.usage;
-  const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
+  const showCost = v.costShown();
+  const cost = !showCost || tier !== "full" ? null : u?.cost ?? null;
   if (u && (u.percent != null || cost != null)) {
     const win = u.contextWindow ?? s.model?.contextWindow ?? null;
     const tip = [
       u.percent != null ? `${Math.round(u.percent)}% of the context window` : null,
       u.contextTokens != null ? `${count(u.contextTokens)}${win ? ` / ${count(win)}` : ""} tokens` : null,
-      (caps?.cost === false ? null : u?.cost ?? null) != null ? `${money(u.cost)} this session` : null,
+      (showCost ? u?.cost ?? null : null) != null ? `${money(u.cost)} this session` : null,
     ].filter(Boolean).join(" · ");
     left.push(chipEl("chip-context", t, { tip }).when(tiny, (e) => e.px(6))
       .when(u.percent != null, (e) => e.child(ring(u.percent, t)).when(!small, (x) => x.child(div().text_size(11.5).child(`${Math.round(u.percent)}%`))))
       .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost)))));
     drawn.push("context", ...(cost != null ? ["cost"] : []));
   }
+  // The chips before the limits, their width estimated (a chip added before them adds its own).
+  const chipsW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
+  // The account's usage limits (a subscription's windows, as the agent reports them: protocol.md
+  // v3.11), those not reset yet. The full tier only, as many as fit after the chips before them
+  // (fitLimits): they go before the cost and the context. Coloured by the most used window (always
+  // one of those shown), as the ring is. settings.json `"limits": false` hides them.
+  const now = Date.now();
+  const limits = tier !== "full" || !v.limitsShown() ? [] : (s.limits ?? []).filter((l) => !l.resetsAt || l.resetsAt > now);
+  const fit = fitLimits(limits, width - chipsW - FOOTER_RESERVE);
+  v.footerLimits = null; // (the dump: the chip's text and tooltip)
+  if (fit) {
+    const top = Math.max(...limits.map((l) => l.usedPercent));
+    const tip = limitsTip(limits, v.providerName(), now);
+    left.push(chipEl("chip-limits", t, { tip }).text_size(11.5).text_color(usageColor(top, t, t.dim)).child(fit.text));
+    drawn.push("limits");
+    v.footerLimits = { text: fit.text, tip };
+  }
   v.footerChips = drawn;
   // Statuses: as many chips as fit, then "+N".
-  const leftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
-  let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40);
+  const leftW = chipsW + (fit ? fit.w : 0);
+  let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - FOOTER_RESERVE);
   const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
   const shown = [];
   for (const x of list) {
-    const w = STATUS_W(x.text);
+    const w = chipW(x.text, STATUS_MAX);
     if (w > room && shown.length < list.length) break;
     room -= w + 4;
     shown.push(x);
@@ -186,14 +237,10 @@ export function widgetTray(v, list, t) {
 }
 
 // Queued steers and follow-ups: [label, text]. A subagent's report (an
-// `hc send`, queue.steeringFrom / followUpFrom in protocol v3.1, else the
-// text's `<hc from=…>` envelope) says so: "Report from t7 review".
+// `hc send`, queue.steeringFrom / followUpFrom, set by the host) says so:
+// "Report from t7 review".
 export function queueLabels(s) {
-  const label = (k, x, from) => {
-    const env = unwrapHc(x);
-    const who = from ?? env.from;
-    return who ? [`Report from ${who}`, (env.from ? env.text : x).trim()] : [k, x];
-  };
+  const label = (k, x, from) => (from ? [`Report from ${from}`, x.trim()] : [k, x]);
   return [...s.queue.steering.map((x, i) => label("Steer", x, s.queue.steeringFrom?.[i])),
     ...s.queue.followUp.map((x, i) => label("Follow-up", x, s.queue.followUpFrom?.[i]))];
 }
@@ -212,9 +259,8 @@ export function queueChips(v, s, t) {
       const can = Boolean(id && removable?.[i]);
       // ⇄ to the steering lane only for an agent that takes steers.
       const movable = can && (kind === "steer" || s.capabilities?.steer !== false);
-      const env = unwrapHc(x);
-      const who = from?.[i] ?? env.from;
-      const text = (env.from ? env.text : x).trim();
+      const who = from?.[i] ?? null;
+      const text = x.trim();
       const btn = (name, tip, what) => div().id(`queued-${name}-${kind}-${i}`).flex_none().p(3).rounded(5).cursor_pointer().text_color(t.dim)
         .hover((st) => st.text_color(t.foreground).bg(t.hover)).tooltip(tip)
         .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:${what}:${id}`, cx); })

@@ -1,11 +1,11 @@
 // new-chat: the "New chat with…" launcher, and the commands that open chats.
 //
 // As an overlay (`mod.open:new-chat`, the "open" key: cmd-i): the agents that are
-// installed (Pi, Claude Code, Codex, Antigravity: knownAgents; until it answers, its last
+// installed (Pi, Claude Code, Codex, Antigravity, omp, Devin: knownAgents; until it answers, its last
 // answer, else every one), then Terminal. A new tab with the chat (mod chat, props {chat,
 // cwd, provider}), or a shell, for the focused terminal's folder (else the space's). Keys:
-// p / c / x / a / t pick (the launcher has no text field, so letters are always picks),
-// 1–5 the rows as numbered on screen, ↑↓ move, Enter opens the selected one (the last
+// p / c / x / a / o / d / t pick (the launcher has no text field, so letters are always picks),
+// 1–7 the rows as numbered on screen, ↑↓ move, Enter opens the selected one (the last
 // choice, kept in <appHome>/data/herdr-chat/launcher.json), Esc closes. The dialog
 // fits its rows. Its commands: `new-chat.pick:<id>` (a row on screen), `new-chat.enter`.
 //
@@ -13,7 +13,7 @@
 // install/layout.ts): always on screen at no size, so it takes the commands a
 // key or another mod runs while no launcher is open:
 // - `new-chat.open`: the launcher (as mod.open:new-chat; again: closes it);
-// - `new-chat.pi`, `new-chat.claude`, `new-chat.codex`, `new-chat.agy`: that agent's chat, in a new tab
+// - `new-chat.pi`, `new-chat.claude`, `new-chat.codex`, `new-chat.agy`, `new-chat.omp`, `new-chat.devin`: that agent's chat, in a new tab
 //   (not in another machine's space or terminal: it says so); `new-chat.terminal`: a shell tab;
 // - `new-chat.continue:<terminal>`: chat-menu's Continue as chat (an agent's
 //   TUI handed over to a chat on its session, see continueAsChat);
@@ -52,6 +52,8 @@ const CHOICES = [
   { id: "claude", label: "Claude Code", icon: "claude", letter: "c" },
   { id: "codex", label: "Codex", icon: "codex", letter: "x" },
   { id: "agy", label: "Antigravity", icon: "agy", letter: "a" },
+  { id: "omp", label: "omp", icon: "omp", tint: true, letter: "o" },
+  { id: "devin", label: "Devin", icon: "devin", tint: true, letter: "d" },
   { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true },
 ];
 const PREFS = () => `${appHome()}/data/herdr-chat/launcher.json`;
@@ -106,10 +108,11 @@ const term = (addr) => terminals().find((t) => t.address === addr);
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
 const NAMES = Object.fromEntries(CHOICES.map((c) => [c.id, c.label]));
 
-// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity) → ours:
+// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity, omp as omp
+// or oh-my-pi, Devin as devin) → ours:
 // every agent of CHOICES, for the launcher's installed check (knownAgents() keys) and for Continue as chat (a TUI's
 // agent). Kept the same as chat-menu's copy.
-const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy" };
+const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", devin: "devin" };
 
 /** The agent a terminal runs, as Herdr reports it (an id of CHOICES), else null. */
 export function agentOf(t) {
@@ -119,7 +122,7 @@ export function agentOf(t) {
 
 /**
  * Why a terminal can't continue as a chat (null: it can): a live agent TUI
- * (Pi, Claude Code, Codex, Antigravity) of this computer's, idle or done. `why` says why
+ * (Pi, Claude Code, Codex, Antigravity, omp; not Devin) of this computer's, idle or done. `why` says why
  * not; `note`, when set, is an agent's TUI that can't continue now (another
  * machine's, or while it works): chat-menu shows the item disabled with it,
  * and `why` is the sentence to show. Which session it has open is the host's
@@ -132,6 +135,8 @@ export function cantContinue(t) {
   if (!agentOf(t)) return { why: "not an agent's TUI" };
   // Antigravity's conversation is the file its TUI has open, which Windows doesn't list (host/providers/agy/tui.ts).
   if (agentOf(t) === "agy" && WIN) return { why: "Antigravity can't continue as a chat on Windows: use /resume in a new Antigravity chat.", note: "Not on Windows" };
+  // Devin's sessions share one database, so which one its TUI has open can't be found (host/providers/devin/tui.ts).
+  if (agentOf(t) === "devin") return { why: "Devin can't continue as a chat: use /resume in a new Devin chat.", note: "Not for Devin" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);
   if (machine) return { why: `This agent runs on ${machine}: chats run on this computer only.`, note: `On ${machine}` };

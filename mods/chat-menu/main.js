@@ -28,9 +28,10 @@ function chatOf(p) {
 // Windows (as new-chat's WIN).
 const WIN = ["windows", "win32"].includes(os.platform());
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
-// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity) → ours.
+// Herdr's names for the agents (its status reports Claude Code as claude-code, Antigravity as antigravity, omp as omp
+// or oh-my-pi, Devin as devin) → ours.
 // A copy of new-chat's.
-const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy" };
+const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", devin: "devin" };
 const agentOf = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent].map((a) => HERDR_AGENTS[a]).find(Boolean) ?? null;
 
 /** Why a terminal can't continue as a chat (null: it can; `note`: shown disabled with it). A copy of new-chat's. */
@@ -40,6 +41,8 @@ export function cantContinue(t) {
   if (!agentOf(t)) return { why: "not an agent's TUI" };
   // Antigravity's conversation is the file its TUI has open, which Windows doesn't list (host/providers/agy/tui.ts).
   if (agentOf(t) === "agy" && WIN) return { why: "Antigravity can't continue as a chat on Windows: use /resume in a new Antigravity chat.", note: "Not on Windows" };
+  // Devin's sessions share one database, so which one its TUI has open can't be found (host/providers/devin/tui.ts).
+  if (agentOf(t) === "devin") return { why: "Devin can't continue as a chat: use /resume in a new Devin chat.", note: "Not for Devin" };
   // Another machine's agent ("box/t7"): it runs there, and a chat's host would run here.
   const machine = machineOf(t.address);
   if (machine) return { why: `This agent runs on ${machine}: chats run on this computer only.`, note: `On ${machine}` };

@@ -28,6 +28,7 @@ export class Timeline {
     this.id = id;
     this.scale = scale;
     this.heights = new Map();
+    this.widths = new Map(); // row id → the width (layout px) its height was measured at
     this.offsets = new Map();
     this.sticky = true;
     this.top = 0;
@@ -134,17 +135,27 @@ export class Timeline {
     const measured = (it) => div().id(`row-${it.id}`).w_full()
       .child(row(it)).on_size_change((s, cx) => {
       const h = s.height / this.scale();
+      const w = s.width / this.scale();
       const old = this.heights.get(it.id);
+      const rewrapped = Math.abs((this.widths.get(it.id) ?? w) - w) >= 0.5; // the pane's width or the zoom changed
+      this.widths.set(it.id, w);
       if (old !== undefined && Math.abs(old - h) < 0.01) return;
       const was = this.h(it); // the height it was laid out with: its last measure, else the estimate
       this.heights.set(it.id, h);
       this.heightsSeen?.add(it.id, Math.round(h));
-      // A row above the viewport changed size: keep the view still. The rows
-      // after it move by as much, so their offsets (a prepend's anchor) do too.
+      // The rows after it move by as much, so their offsets (a prepend's anchor) do too.
       const off = this.offsets.get(it.id);
-      if (!this.sticky && off !== undefined && off < this.top) {
-        this.top += h - was;
+      if (off !== undefined) {
         for (const [id, o] of this.offsets) if (o > off) this.offsets.set(id, o + h - was);
+        // A row whose top is above the view changed size: keep what's on screen still.
+        const entirelyAbove = off + was <= this.top;
+        const straddles = off < this.top && !entirelyAbove;
+        // A straddling row keeps its bottom (the view moves) when it shrank (a "Show less" stays
+        // under the pointer), rewrapped to a new width (zoom, resize) or was first measured (its
+        // estimate corrected). Only one whose content grew keeps its top: it grows downward, and
+        // the text being read stays put (#91).
+        const keepsBottom = straddles && (h < was || rewrapped || old === undefined);
+        if (!this.sticky && (entirelyAbove || keepsBottom)) this.top += h - was;
       }
       // Sticky, a known row growing needs no redraw: it's pinned to the bottom.
       if (!this.sticky || old === undefined) cx.notify();
