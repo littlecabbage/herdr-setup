@@ -39,7 +39,7 @@ export class PanelToggle {
       IconButton({
         id: "panel-toggle",
         icon: "panel-right",
-        label: panel.hidden ? "Show sidebar" : "Hide sidebar",
+        label: panel.hidden ? "Show right panel" : "Hide right panel",
         iconSize: 16,
         muted: panel.hidden,
         onClick: () => this.toggle(),

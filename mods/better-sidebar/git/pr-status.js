@@ -60,6 +60,7 @@ export class PRStatusObserver {
     if (this.busy) return;
 
     const due = [...this.places].filter(([key, place]) => {
+      if (place.visible === false) return false;
       const last = this.checked.get(key);
       return !last || last.branch !== place.branch || Date.now() - last.at >= PR_POLL_MS;
     });
@@ -100,12 +101,13 @@ export class PRStatusObserver {
   // A lookup may finish after navigation or a branch switch. Publish only if
   // the caller's checkout snapshot still describes a tracked space.
   isCurrent(key, place) {
-    return this.places.has(key) && this.places.get(key).branch === place.branch;
+    const current = this.places.get(key);
+    return current && current.visible !== false && current.branch === place.branch;
   }
 
   async lookup(place) {
     const git = (args) =>
-      exec("git", ["--no-optional-locks", ...args], { cwd: place.folder, on: place.machine });
+      exec("git", ["--no-optional-locks", ...args], { cwd: place.folder, on: place.machine, timeout: 10000 });
     const head = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
     if (head.code !== 0) {
       if (head.code === 1 || /not a git repository/i.test(head.stderr ?? "")) return [];
@@ -183,7 +185,7 @@ export class PRStatusObserver {
     if (cached && Date.now() - cached.at < PR_POLL_MS) return cached.data;
     // Stamp when the call started, like the poll does, so the next poll never lands on this entry.
     const at = Date.now();
-    const result = await exec("gh", args);
+    const result = await exec("gh", args, { timeout: 15000 });
     if (result.code !== 0)
       throw new Error((result.stderr || "GitHub unavailable; check gh auth login").trim());
     const data = JSON.parse(result.stdout);

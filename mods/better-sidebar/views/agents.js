@@ -5,9 +5,11 @@ import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   agents,
+  checking,
   terminals,
   panes,
   focused,
+  openOverlay,
   spaces,
   run,
   theme,
@@ -18,6 +20,7 @@ import {
   layout,
 } from "herdr";
 import { findNode } from "./find-node.js";
+import { Navigation } from "./navigation.js";
 import { loadSettings } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
 import { TEXT, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
@@ -158,6 +161,27 @@ function agentLabel(paneByTab = new Map(), tabCounts = new Map(), tabById = null
   };
 }
 
+// Distinguish splits before the shared tab title, even when the row truncates.
+function splitLabels(agents, counts) {
+  const labels = new Map();
+  const byTab = new Map();
+  for (const a of agents) {
+    if (counts.get(a.tab) < 2) continue;
+    if (!byTab.has(a.tab)) byTab.set(a.tab, []);
+    byTab.get(a.tab).push(a);
+  }
+  for (const peers of byTab.values()) {
+    const candidates = peers.map((a) => [a.pane_name?.trim(), title({ named: false, name: "" }, a)]);
+    peers.forEach((a, i) => {
+      const unique = candidates[i].find((s) =>
+        s && s !== a.tab_name && !candidates.some((other, j) => i !== j && other.includes(s)),
+      );
+      labels.set(a.address, unique || a.address);
+    });
+  }
+  return labels;
+}
+
 // Same group next to each other, so the list reads, and next-agent keys move, in order.
 function gatherGroups(list, groupOf, sortId) {
   const gathered = new Map();
@@ -176,6 +200,7 @@ export class Agents {
     this.sortOpen = false;
     this.sortFocus = cx.focus_handle();
     this.folded = new Set();
+    this.nav = new Navigation();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try {
       this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
@@ -193,7 +218,10 @@ export class Agents {
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     this.migratingPins = new Set();
     this.nameBy = DEFAULT_SETTINGS.agent_name;
-    cx.timer.every(30000, (cx) => cx.notify());
+    if (checking()) return;
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible && !findNode(layout(), "sidebar")?.hidden) cx.notify();
+    });
     // The spaces view reports problems with the settings; this one only needs the name.
     cx.spawn(async (cx) => {
       const { settings } = await loadSettings("better-sidebar", DEFAULT_SETTINGS);
@@ -289,17 +317,33 @@ export class Agents {
     });
   }
 
+  // Native menus take explicit IDs so right-clicking never selects the row.
+  menu(tab, target, cx) {
+    cx.stop_propagation();
+    openOverlay({ mod: "menu", kind: "popup", width: 280, height: 310, props: { tab, target } });
+  }
+
   peek(addr) {
     run("terminal.peek", { terminal: addr });
   }
 
   // Live sub-agents grouped by parent address so tree() builds in one pass.
-  liveChildrenMap(all) {
+  liveChildrenMap(all, kept = new Map()) {
     const map = new Map();
+    const hidden = new Map();
+    for (const k of all) {
+      if (k.parent && !kept.has(k.address) && (k.status === "done" || k.status === "finished"))
+        hidden.set(k.address, k.parent);
+    }
     for (const k of all) {
       if (k.state !== "live" || !k.parent) continue;
-      let list = map.get(k.parent);
-      if (!list) map.set(k.parent, (list = []));
+      if (hidden.has(k.address)) continue;
+      // Keep active descendants visible even after a temporary parent finishes.
+      let parent = k.parent;
+      for (let i = 0; hidden.has(parent) && i < hidden.size; i++) parent = hidden.get(parent);
+      if (hidden.has(parent) || parent === k.address) continue;
+      let list = map.get(parent);
+      if (!list) map.set(parent, (list = []));
       list.push(k);
     }
     return map;
@@ -319,12 +363,13 @@ export class Agents {
     });
   }
 
-  subRow(t, s, shown, compact) {
+  subRow(t, s, view) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
-    const on = k.address === shown;
-    return h_flex()
+    const pane = view.paneByTerminal.get(k.address);
+    const on = k.address === view.shown;
+    const row = h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
       .pr(8)
@@ -336,11 +381,17 @@ export class Agents {
       .text_size(12.5)
       .when(on, (el) => el.bg(`${t.accent.slice(0, 7)}38`))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() =>
-        this.listed.has(k.address)
-          ? run("pane.focus", { terminal: k.address })
-          : this.peek(k.address),
-      )
+      .cursor_pointer()
+      .tooltip(pane ? "Focus pane · Double-click to rename" : "Preview helper · Keep from preview")
+      .when(pane, (el) => el.on_mouse_down("right", (_event, cx) =>
+        this.menu("pane", { pane: pane.pane, terminal: k.address }, cx),
+      ))
+      .on_click((event) => {
+        if (!pane) return this.peek(k.address);
+        if (event.click_count === 2) return run("pane.rename", { pane: pane.pane });
+        view.nav.clicked({ pane: pane.pane });
+        run("pane.focus", { pane: pane.pane });
+      })
       .children(
         s.lines.map((l) =>
           div()
@@ -360,9 +411,11 @@ export class Agents {
           .flex_1()
           .truncate()
           .text_color(on ? t.foreground : t.muted)
-          .child(k.name || k.template || k.program?.name || k.address),
+          .child(pane?.name || k.name || k.template || k.program?.name || k.address),
       )
-      .child(this.status(t, { status: st }, compact));
+      .child(this.status(t, { status: st }, view.byPriority));
+    if (on) view.nav.target = row;
+    return row;
   }
 
   // compact: a ! for blocked where a header already says "Needs you".
@@ -417,10 +470,12 @@ export class Agents {
   render(opts = {}) {
     const t = theme();
     const view = opts.view ?? this.readView();
+    this.nav.begin(view.focus, view.collapsed ? "rail" : view.sort.id);
     setAgentOrder(view.list.map((a) => a.address));
     const rows = view.collapsed
       ? view.list.flatMap((a, i) => this.agentWithSubs(a, i, view, t))
       : view.groups.flatMap((group, index) => this.groupRows(group, index, view, t));
+    this.nav.reveal(rows);
 
     return v_flex()
       .size_full()
@@ -434,6 +489,7 @@ export class Agents {
       .child(
         v_flex()
           .id("ag-list")
+          .track_scroll(this.nav.scroll)
           .flex_1()
           .min_h(0)
           .px(view.collapsed ? 0 : 8)
@@ -455,9 +511,12 @@ export class Agents {
     this.listed = new Map(unordered.map((a) => [a.address, a.status]));
     this.track(unordered, now);
     this.migratePins(all);
-    // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
-    // it, it gets no row of its own, unless it's pinned.
-    const childrenByParent = this.liveChildrenMap(all);
+    // A pinned helper gets a shortcut but its canonical row stays in the
+    // parent's tree. Never render its descendants twice.
+    const allPanes = panes();
+    const paneByTerminal = new Map();
+    for (const p of allPanes) if (p.terminal) paneByTerminal.set(p.terminal, p);
+    const childrenByParent = this.liveChildrenMap(all, paneByTerminal);
     const nested = new Set(
       unordered.flatMap((a) => this.tree(all, a.address, [], childrenByParent).map((s) => s.t.address)),
     );
@@ -467,14 +526,13 @@ export class Agents {
     const urgency = this.urgencies(shown, all, childrenByParent);
     const ordered = byPriority ? this.byUrgency(shown, urgency) : shown;
     const pinned = ordered.filter((a) => a.pinned);
-    const unpinned = ordered.filter((a) => !a.pinned);
+    const roots = ordered.filter((a) => !nested.has(a.address));
 
     const sp = spaces();
     const tabById = new Map();
     for (const s of sp) {
       for (const tab of s.tabs ?? []) tabById.set(tab.id, tab);
     }
-    const allPanes = panes();
     const panesByTab = new Map();
     for (const p of allPanes) {
       let list = panesByTab.get(p.tab);
@@ -490,9 +548,14 @@ export class Agents {
     for (const a of shown) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const label = agentLabel(paneByTab, tabCounts, tabById);
     const groupOf = grouping(sort.id, label);
-    const rest = groupOf ? gatherGroups(unpinned, groupOf, sort.id) : unpinned;
-    const list = [...pinned, ...rest];
+    const grouped = groupOf ? gatherGroups(roots, groupOf, sort.id) : roots;
+    const list = [...pinned, ...grouped.filter((a) => !a.pinned)];
     const focus = focused();
+    const lit = litAgent(unordered, shown, focus);
+    const path = new Set();
+    const parents = new Map(all.map((k) => [k.address, k.parent]));
+    for (let id = focus?.terminal ?? lit; id && !path.has(id); id = parents.get(id)) path.add(id);
+    if (lit) path.add(lit);
     return {
       sort,
       count: shown.length,
@@ -500,17 +563,22 @@ export class Agents {
       sp,
       allPanes,
       panesByTab,
+      paneByTerminal,
       childrenByParent,
-      model: shown,
+      model: shown.filter((a) => !nested.has(a.address)),
       now,
       byPriority,
       collapsed: narrow(),
-      shown: focus?.agent,
+      nav: this.nav,
+      focus,
+      path,
+      shown: focus?.terminal ?? lit,
       shownTab: focus?.tab,
-      lit: litAgent(unordered, shown, focus),
+      lit,
+      splits: splitLabels(shown, tabCounts),
       list,
       label,
-      groups: this.makeGroups(pinned, rest, groupOf, byPriority, urgency),
+      groups: this.makeGroups(pinned, grouped, groupOf, byPriority, urgency),
     };
   }
 
@@ -544,8 +612,8 @@ export class Agents {
     return groups;
   }
 
-  toggleFold(id, cx) {
-    if (!this.folded.delete(id)) this.folded.add(id);
+  toggleFold(id, folded, nav, cx) {
+    nav.toggle(this.folded, id, folded);
     cx.notify();
   }
 
@@ -592,15 +660,19 @@ export class Agents {
   }
 
   groupRows(group, index, view, t) {
-    const members = this.folded.has(group.id)
+    const shortcut = group.id === "pinned";
+    const current = !shortcut && group.members.some((a) => view.path.has(a.address));
+    const folded = view.nav.folded(this.folded, group.id, current);
+    const members = folded
       ? []
-      : group.members.flatMap((a, i) => this.agentWithSubs(a, i, view, t));
-    return [this.groupHeader(group, index, view, t), ...members];
+      : group.members.flatMap((a, i) =>
+          shortcut ? [this.agentRow(a, [], view, t, true)] : this.agentWithSubs(a, i, view, t),
+        );
+    return [this.groupHeader(group, index, view, t, folded), ...members];
   }
 
   // Folded, a group's header also says its most urgent state.
-  groupHeader(group, index, view, t) {
-    const folded = this.folded.has(group.id);
+  groupHeader(group, index, view, t, folded) {
     const top = group.members.reduce(
       (most, a) => ((RANK[a.status] ?? 0) > (RANK[most] ?? 0) ? a.status : most),
       null,
@@ -614,21 +686,35 @@ export class Agents {
       folded,
       divided: index > 0,
       action: showTop ? this.status(t, { status: top }, true) : null,
-      onClick: (cx) => this.toggleFold(group.id, cx),
+      onClick: (cx) => this.toggleFold(group.id, folded, view.nav, cx),
     });
   }
 
   agentWithSubs(a, i, view, t) {
-    if (view.collapsed) return [this.railRow(a, i, t, view.lit)];
+    if (view.collapsed) {
+      const row = this.railRow(a, i, t, view);
+      if (view.path.has(a.address)) view.nav.target = row;
+      return [row];
+    }
     const subs = this.tree(view.all, a.address, [], view.childrenByParent);
-    const row = this.agentRow(a, subs, view, t);
-    if (this.folded.has(a.address)) return [row];
-    return [row, ...subs.map((s) => this.subRow(t, s, view.shown, view.byPriority))];
+    const current = subs.some((s) => s.t.address === view.shown);
+    const folded = view.nav.folded(this.folded, a.address, current);
+    const row = this.agentRow(a, subs, view, t, false, folded);
+    if (a.address === view.lit) view.nav.target = row;
+    if (folded) return [row];
+    return [row, ...subs.map((s) => this.subRow(t, s, view))];
   }
 
-  railRow(a, i, t, lit) {
+  focusAgent(a, view) {
+    view.nav.clicked({ pane: a.pane });
+    run("pane.focus", { pane: a.pane });
+  }
+
+  railRow(a, i, t, view) {
+    const lit = view.lit;
     return h_flex()
       .id(`ag-${a.address}`)
+      .tooltip(`${a.space_name} · ${a.pane_name || a.tab_name} · ${a.status}`)
       .h(26)
       .px(8)
       .flex_none()
@@ -636,7 +722,7 @@ export class Agents {
       .gap(4)
       .when(a.address === lit, (el) => el.bg(`${t.accent.slice(0, 7)}38`))
       .when(a.address !== lit, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => this.focusAgent(a, view))
       .child(
         div()
           .flex_1()
@@ -656,15 +742,17 @@ export class Agents {
       );
   }
 
-  agentRow(a, subs, view, t) {
+  agentRow(a, subs, view, t, shortcut = false, folded = false) {
     const pic = icon(a.program, 16, t.foreground);
-    const hovered = this.hovered === a.address;
+    const id = shortcut ? `shortcut-${a.address}` : a.address;
+    const hovered = this.hovered === id;
+    const toggle = (cx) => this.toggleFold(a.address, folded, view.nav, cx);
     const when = this.since(a);
     // An agent on another machine (`vps/t7`) says which.
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const on = a.address === view.lit;
     return h_flex()
-      .id(`ag-${a.address}`)
+      .id(`ag-${id}`)
       .px(8)
       .h(30)
       .flex_none()
@@ -675,18 +763,25 @@ export class Agents {
       .cursor_pointer()
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_hover((on, cx) => {
-        if (on) this.hovered = a.address;
-        else if (hovered) this.hovered = null;
+        if (on) this.hovered = id;
+        else if (this.hovered === id) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
-      .when(Boolean(pic), (el) => el.child(this.agentIcon(a, pic, subs)))
+      .on_mouse_down("right", (_event, cx) =>
+        this.menu("pane", { pane: a.pane, terminal: a.address }, cx),
+      )
+      .on_click((event) => {
+        if (event.click_count === 2) return run("pane.rename", { pane: a.pane });
+        this.focusAgent(a, view);
+      })
+      .when(Boolean(pic), (el) => el.child(pic))
       .child(this.agentName(a, view, t))
       .when(Boolean(machine), (el) =>
         el.child(div().text_size(TEXT.badge).text_color(t.dim).child(machine)),
       )
-      .when(subs.length > 0, (el) => el.child(this.foldButton(a, subs, t)))
-      .when(hovered, (el) => el.child(this.pinButton(a, t)))
+      .when(subs.length > 0, (el) => el.child(this.foldButton(a, subs, t, folded, toggle)))
+      .when(hovered, (el) => el.child(this.pinButton(a, id, t)))
+      .when(!hovered && a.pinned && !shortcut, (el) => el.child(Icon("pin", 12).text_color(t.dim)))
       .when(!hovered && Boolean(when), (el) =>
         el.child(
           div()
@@ -718,7 +813,7 @@ export class Agents {
       ? { icon: head.icon, tint: !head.color }
       : { icon: icons[mods[0]?.mod], tint: true };
     const pic = icon(l?.program, 16, t.dim) ?? icon(pub, 16, t.dim);
-    return h_flex()
+    const row = h_flex()
       .id(`tab-${tab.id}`)
       .px(8)
       .h(30)
@@ -729,7 +824,12 @@ export class Agents {
       .when(lit, (el) => el.bg(`${t.accent.slice(0, 7)}38`))
       .cursor_pointer()
       .when(!lit, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => {
+      .on_mouse_down("right", (_event, cx) =>
+        this.menu("tab", { id: tab.id, space: w.id }, cx),
+      )
+      .on_click((event) => {
+        if (event.click_count === 2) return run("tab.rename", { id: tab.id });
+        view?.nav.clicked({ tab: tab.id });
         run("space.select", { id: w.id });
         run("tab.select", { id: tab.id });
       })
@@ -743,6 +843,8 @@ export class Agents {
           .child(div().min_w(0).truncate().text_color(lit ? t.foreground : t.muted).child(name))
           .when(Boolean(prog) && prog !== name, (el) => el.child(this.programName(prog, t))),
       );
+    if (lit && view) view.nav.target = row;
+    return row;
   }
 
   // The program, quietly after a row's name under its space.
@@ -750,23 +852,11 @@ export class Agents {
     return div().flex_1().min_w(0).truncate().text_size(TEXT.caption).text_color(t.dim).child(prog);
   }
 
-  // With sub-agents, clicking the icon folds them.
-  agentIcon(a, pic, subs) {
-    return div()
-      .id(`agent-fold-${a.address}`)
-      .when(subs.length > 0, (el) =>
-        el.on_click((_e, cx) => {
-          cx.stop_propagation();
-          this.toggleFold(a.address, cx);
-        }),
-      )
-      .child(pic);
-  }
-
   // What a row is called: its tab's title, as Herdr's tab bar shows it, or with
   // `agent_name: "title"` the terminal's live title, what the agent says it's doing.
   // Either falls back to the other. The icon says which agent it is.
   rowName(a, label) {
+    if (a.pane_name) return a.pane_name;
     const tab = a.tab_name || label;
     return this.nameBy === "title" ? clean(a.title) || tab : tab;
   }
@@ -775,7 +865,8 @@ export class Agents {
   agentName(a, view, t) {
     const label = view.label(a);
     const namesSpace = !view.nested;
-    const name = this.rowName(a, label);
+    const split = view.splits.get(a.address);
+    const name = split ? `${split} · ${a.tab_name || label}` : this.rowName(a, label);
     const prog = a.program?.name;
     const idle = a.status === "idle" && a.address !== view.lit;
     return h_flex()
@@ -786,7 +877,8 @@ export class Agents {
       .child(
         div()
           .min_w(0)
-          .max_w(namesSpace ? 140 : 200)
+          .when(namesSpace, (el) => el.max_w(140))
+          .tooltip(name)
           .truncate()
           .text_color(idle ? t.muted : t.foreground)
           .child(name),
@@ -800,12 +892,13 @@ export class Agents {
   }
 
   // The fold chevron; folded, the count too, colored by the most urgent one.
-  foldButton(a, subs, t) {
+  foldButton(a, subs, t, folded, toggle) {
     const statuses = subs.map((s) => kidStatus(s.t, this.listed));
     const top = statuses.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-    const open = !this.folded.has(a.address);
+    const open = !folded;
     return div()
       .id(`fold-${a.address}`)
+      .tooltip(open ? "Hide helpers" : "Show helpers")
       .h(18)
       .px(3)
       .gap(3)
@@ -818,16 +911,16 @@ export class Agents {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        this.toggleFold(a.address, cx);
+        toggle(cx);
       })
       .child(Icon(`chevron-${open ? "down" : "right"}`, 11))
       .when(!open, (el) => el.child(String(subs.length)));
   }
 
-  pinButton(a, t) {
+  pinButton(a, id, t) {
     const pinned = a.pinned;
     return div()
-      .id(`pin-${a.address}`)
+      .id(`pin-${id}`)
       .flex_none()
       .p(2)
       .rounded(4)
@@ -838,7 +931,7 @@ export class Agents {
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run("terminal.pin", { terminal: a.address, pinned: !pinned });
-        // The row moves away from under the pointer, and no hover-out comes.
+        // Adding/removing the shortcut can move the row without a hover-out.
         this.hovered = null;
         cx.notify();
       })

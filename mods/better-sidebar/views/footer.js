@@ -3,7 +3,8 @@
 // opens Better Config, and shows only when that mod is installed.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { theme, run, updates, readTextFile, appHome } from "herdr";
+import { theme, run, updates, readTextFile, appHome, layout } from "herdr";
+import { findNode } from "./find-node.js";
 import { Icon, SIZE } from "./ui.js";
 
 export class Footer {
@@ -22,7 +23,7 @@ export class Footer {
     return h_flex()
       .id(id)
       .h(SIZE.icon)
-      .px(6)
+      .px(this.compact ? 3 : 6)
       .gap(3)
       .flex_none()
       .items_center()
@@ -38,11 +39,13 @@ export class Footer {
 
   render() {
     const t = theme();
-    const updateDot = updates().app.ready ? [div().size(6).rounded_full().bg(t.accent)] : [];
+    const width = findNode(layout(), "sidebar")?.size?.px ?? Infinity;
+    this.compact = width < 130;
+    const updateDot = !this.compact && updates().app.ready ? [div().size(6).rounded_full().bg(t.accent)] : [];
     return h_flex()
       .id("sidebar-footer")
       .size_full()
-      .px(8)
+      .px(this.compact ? 1 : 8)
       .gap(2)
       .items_center()
       .bg(t.chrome)
@@ -54,7 +57,7 @@ export class Footer {
           ...updateDot,
         ]),
       )
-      .when(this.hasConfig, (el) =>
+      .when(this.hasConfig && width >= 68, (el) =>
         el.child(
           this.button("mod-settings", "Mod settings", () => run("mod.open", { name: "better-config" }), t, [
             Icon("sliders"),
@@ -65,7 +68,7 @@ export class Footer {
       .child(div().flex_1())
       .child(
         this.button("machine", "Add machine", () => run("mod.open", { name: "machine-add" }), t, [
-          Icon("plus", 12),
+          ...(this.compact ? [] : [Icon("plus", 12)]),
           Icon("server"),
         ]),
       );

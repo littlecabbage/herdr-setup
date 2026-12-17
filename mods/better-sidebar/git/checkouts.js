@@ -6,15 +6,28 @@ const basename = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A Git read that hangs (a lock, a slow mount) must not hold up the whole list.
 const GIT_TIMEOUT_MS = 10000;
 
-// The first terminal defines a space's checkout, not whichever pane is focused.
-// Pass a panes() snapshot: each API call copies the full pane list.
-export function spaceFolder(space, paneList) {
-  const tabIDs = new Set((space.tabs ?? []).map((tab) => tab.id));
-  return paneList.find((pane) => tabIDs.has(pane.tab) && pane.cwd)?.cwd || space.folder;
+// Keep the original first terminal for worktree grouping. Only the displayed
+// checkout follows each space's selected tab and its focused split.
+export function spacePanes(spaces, panes, focus) {
+  const byTab = new Map();
+  const result = new Map();
+  for (const space of spaces) {
+    const tabs = space.tabs ?? [];
+    const active = focus?.space === space.id ? focus.tab : null;
+    const entry = { tab: active ?? tabs.find((t) => t.active)?.id };
+    result.set(space.id, entry);
+    for (const tab of tabs) byTab.set(tab.id, entry);
+  }
+  for (const pane of panes) {
+    const entry = byTab.get(pane.tab);
+    if (!entry || !pane.cwd) continue;
+    entry.first ??= pane;
+    if (entry.tab !== pane.tab) continue;
+    if (focus?.pane && pane.pane === focus.pane) entry.focused = pane;
+    if (!entry.selected || pane.focused) entry.selected = pane;
+  }
+  return result;
 }
-
-export const checkoutKey = (space, paneList) =>
-  JSON.stringify([space.machine ?? null, spaceFolder(space, paneList)]);
 
 // Both runs, finished: a read isn't done while one of its pair still holds a slot.
 async function both(a, b) {

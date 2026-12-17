@@ -1,9 +1,13 @@
 // The spaces list: right-aligned branches, nested worktrees and a PR status line.
-// Repository facts follow each space's first terminal.
+// Worktree grouping stays stable while the displayed checkout follows the selected pane.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex } from "gpui-base";
+import { Navigation } from "./navigation.js";
+import { SpaceDrag } from "./space-drag.js";
 import {
   spaces,
+  focused,
+  home,
   machines,
   panes,
   run,
@@ -18,7 +22,7 @@ import {
   checking,
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
-import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
+import { spacePanes, readCheckout } from "../git/checkouts.js";
 import { loadSettings, duration } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
 import { findNode } from "./find-node.js";
@@ -28,7 +32,8 @@ import { TEXT, Icon, IconButton, Badge, Rail, Menu, MenuLabel, MenuOption } from
 // state like the agents' sort. Manual is Herdr's own order, the one dragging changes.
 const SPACE_SORTS = [
   { id: "manual", label: "Manual", icon: "grip-vertical" },
-  { id: "recent", label: "Recent", icon: "clock" },
+  { id: "visited", label: "Recently visited", icon: "clock" },
+  { id: "recent", label: "Recent activity", icon: "spinner" },
   { id: "name", label: "Name", icon: "arrow-down-a-z" },
 ];
 const spaceSortOf = () => {
@@ -45,9 +50,6 @@ const GIT_FALLBACK_MS = 15000;
 // Places looked at together. All at once, a few hundred spaces run out of the
 // app's open files, or past a machine core's 16 running execs.
 const AT_ONCE = 6;
-// A shown-space change this soon after a press in the list came from that press, so the
-// row under the pointer stays where it is.
-const CLICK_MS = 1000;
 
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
@@ -73,9 +75,9 @@ export class Spaces {
   // ── Lifecycle and refresh scheduling ──────────────────────────────────────
 
   init(_props, cx) {
+    this.home = home();
     this.prObserver = new PRStatusObserver();
     this.settings = DEFAULT_SETTINGS;
-    this.applySettings(cx);
     // Repository caches are keyed by [machine, folder], so equal paths on
     // different machines cannot share Git or PR state. null means not a repo.
     this.git = Object.create(null);
@@ -87,18 +89,9 @@ export class Spaces {
     this.ready = {}; // machine -> its layout was readable at the last look
     this.at = {}; // Space ID -> checkout key at the previous refresh.
     this.watching = new Map(); // local repos' pending folder watches
-    // Spaces made while this runs wait (at most a moment) for their git, so a
-    // worktree appears under its repo instead of jumping there.
-    this.shown = new Set(spaces().map((s) => s.id));
-    this.born = {};
-    this.pressed = null;
-    this.over = null;
+    this.nav = new Navigation();
+    this.drag = new SpaceDrag(cx, this.nav, () => spaceSortOf().id === "manual");
     this.renderFrame = null;
-    // Brings the shown space and its rows into view when the shown space changes, as from a key.
-    this.listScroll = ScrollHandle.new();
-    this.lastShown = undefined;
-    this.revealing = false;
-    this.clickedAt = -Infinity;
     this.sortOpen = false;
     this.sortFocus = cx.focus_handle();
     // Each tab's last state and when it changed (ms), kept across restarts, for Recent.
@@ -108,11 +101,29 @@ export class Spaces {
       this.changed = {};
     }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
+    this.visits = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem("spaces.visited") ?? "[]");
+      if (Array.isArray(saved)) this.visits = saved;
+    } catch {
+      // Missing history leaves manual order as the tie breaker.
+    }
     this.frozen = null;
     this.ordering = null; // the last batch of space moves, and when it was made
     this.machines = [];
     this.folded = new Set();
-    this.focusOnly = localStorage.getItem("spaces.focusOnly") === "true";
+    this.foldedSpaces = new Set();
+    try {
+      const saved = JSON.parse(localStorage.getItem("spaces.folded") ?? "[]");
+      if (Array.isArray(saved)) this.foldedSpaces = new Set(saved);
+    } catch {
+      // Keep machine preferences independent of a bad space preference.
+    }
+    // Preserve the existing manual layout until the first preset is chosen.
+    const level = Number(localStorage.getItem("spaces.focusLevel"));
+    this.level = [1, 2, 3].includes(level) ? level :
+      localStorage.getItem("spaces.focusOnly") === "true" ? 1 : 0;
+    this.overrides = new Map();
     try {
       const saved = JSON.parse(localStorage.getItem("machines.folded") ?? "[]");
       this.folded = new Set(Array.isArray(saved) ? saved : []);
@@ -130,11 +141,14 @@ export class Spaces {
     }
     // A check loads the mod once and nothing more: no helpers, no timers, no Git.
     if (checking()) return;
+    this.applySettings(cx);
     this.refreshMachines(cx);
-    cx.timer.every(15000, (cx) => this.refreshMachines(cx));
+    cx.timer.every(15000, (cx) => {
+      if (this.visible() && !this.agentsOnly) this.refreshMachines(cx);
+    });
     // A Git read runs on another machine a process there: only when its answer
     // could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1000, (cx) => this.checkNew(cx));
   }
 
   // Read the installed mod.json once; Herdr restarts the mod when it changes.
@@ -147,37 +161,48 @@ export class Spaces {
     });
   }
 
+  visible() {
+    return window()?.visible && !findNode(layout(), "sidebar")?.hidden;
+  }
+
   checkNew(cx) {
-    const now = Date.now();
+    if (!this.visible()) return;
+    const parents = this.agentsOnly && shared("agents.sort") === "parent";
+    if (this.agentsOnly && !parents) return;
     const sp = spaces();
-    this.updateColors(sp);
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
-    this.publishParents(sp, ps);
+    this.updateColors(sp);
+    const frame = this.createFrame({ sp, ps });
+    this.publishParents(frame);
+    const active = sp.find((w) => w.active);
+    const visible = new Set();
     const places = sp.map((s) => {
-      const tabs = new Set((s.tabs ?? []).map((tab) => tab.id));
-      const folder = spaceFolder(s, ps);
-      return {
-        folder,
-        machine: s.machine,
-        branch:
-          ps.find((p) => tabs.has(p.tab) && p.cwd === folder)?.branch ??
-          this.git[prPlaceKey(s.machine, folder)]?.branch,
-      };
+      const m = s.machine ?? null;
+      const current = active && (active.machine ?? null) === m;
+      const ready = !m || frame.ms.some((k) => k.name === m && k.layout === "ready");
+      const show = !this.isFolded(this.folded, m, current, active);
+      const { key, groupKey, folder, branch } = frame.checkouts.get(s.id);
+      if (ready && (parents || show)) visible.add(groupKey);
+      if (ready && show && !this.agentsOnly) visible.add(key);
+      return { folder, machine: m, branch, visible: ready && show };
     });
-    if (this.settings.pull_request_status) this.prObserver.refresh(places, cx);
-    const due = this.due(now, sp, ps);
+    if (!this.agentsOnly && this.settings.pull_request_status) this.prObserver.refresh(places, cx);
+    const due = this.due(Date.now(), frame);
+    for (const key of due) if (!visible.has(key)) due.delete(key);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
   // a machine that is back, and repos in view whose fallback is due.
-  due(now, spaceList, paneList) {
+  due(now, { sp, ps, checkouts }) {
     const places = Object.create(null);
-    for (const space of spaceList) places[space.id] = checkoutKey(space, paneList);
-    const used = new Set(Object.values(places).filter((key) => JSON.parse(key)[1]));
+    const used = new Set();
+    for (const [id, { key, groupKey, folder }] of checkouts) {
+      places[id] = key;
+      if (folder) used.add(key);
+      if (groupKey !== key) used.add(groupKey);
+    }
     // Places that are gone: their Git answers go too, so a folder visited
     // again is read fresh.
     for (const key of Object.keys(this.git)) {
@@ -188,9 +213,9 @@ export class Spaces {
     }
     const due = new Set([...used].filter((key) => !(key in this.git)));
 
-    this.addChangedBranches(due, now, spaceList, paneList, places);
+    this.addChangedBranches(due, now, checkouts);
     this.addRevisited(due, places, used);
-    this.addFinishedWork(due, spaceList, paneList, places, used);
+    this.addFinishedWork(due, sp, ps, places, used);
     this.addReconnected(due, used);
     this.addFallbacks(due, now, used);
     return due;
@@ -198,12 +223,8 @@ export class Spaces {
 
   // Branch names arrive live from Herdr. Refresh richer Git metadata promptly
   // after a checkout, without waiting for the slower fallback poll.
-  addChangedBranches(due, now, spaceList, paneList, places) {
-    for (const space of spaceList) {
-      const key = places[space.id];
-      const folder = spaceFolder(space, paneList);
-      const tabIDs = new Set((space.tabs ?? []).map((tab) => tab.id));
-      const branch = paneList.find((pane) => tabIDs.has(pane.tab) && pane.cwd === folder)?.branch;
+  addChangedBranches(due, now, checkouts) {
+    for (const { key, branch } of checkouts.values()) {
       const stale = branch && !this.unsure.has(key) && this.git[key]?.branch !== branch;
       if (stale && now - (this.checked[key] ?? 0) > 1000) due.add(key);
     }
@@ -228,7 +249,9 @@ export class Spaces {
       if (!pane.terminal || !spaceByTab[pane.tab]) continue;
       busy[pane.pane] = pane.status === "working" || !(pane.program?.shell || pane.program?.agent);
       if (this.busy[pane.pane] && !busy[pane.pane]) {
-        const key = places[spaceByTab[pane.tab].id];
+        const space = spaceByTab[pane.tab];
+        const key = pane.cwd ? prPlaceKey(space.machine, pane.cwd) : places[space.id];
+        if (!used.has(key)) continue;
         this.sameRepo(key, used).forEach((k) => due.add(k));
       }
     }
@@ -250,8 +273,7 @@ export class Spaces {
     const every = duration(this.settings.git.retry_after, GIT_FALLBACK_MS);
     for (const key of used) {
       const watched = this.git[key] || this.unsure.has(key);
-      const shown = !this.folded.has(JSON.parse(key)[0]);
-      if (watched && shown && now - (this.checked[key] ?? 0) > every) due.add(key);
+      if (watched && now - (this.checked[key] ?? 0) > every) due.add(key);
     }
   }
 
@@ -265,10 +287,13 @@ export class Spaces {
     cx.spawn(async (cx) => {
       try {
         const r = await hc(["machine", "ls", "--json"]);
-        if (r.code === 0)
-          this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+        if (r.code !== 0) return;
+        const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+        if (JSON.stringify(next) === JSON.stringify(this.machines)) return;
+        this.machines = next;
       } catch {
         // Keep the last machine list if core is temporarily unavailable.
+        return;
       }
       cx.notify();
     });
@@ -276,6 +301,7 @@ export class Spaces {
 
   // One look at a time, each place once however often it was asked for meanwhile.
   refreshGit(keys, cx) {
+    if (!this.visible() || (this.agentsOnly && shared("agents.sort") !== "parent")) return;
     for (const k of keys) this.pending.add(k);
     if (this.refreshing) return;
     this.refreshing = true;
@@ -360,8 +386,8 @@ export class Spaces {
 
   // Tells the agents block, a separate copy, which main space each space belongs
   // to: the repository's open main checkout, else the repository's folder name.
-  publishParents(sp, ps) {
-    const known = sp.map((w) => ({ w, g: this.git[checkoutKey(w, ps)] })).filter((r) => r.g);
+  publishParents({ sp, checkouts }) {
+    const known = sp.map((w) => ({ w, g: this.git[checkouts.get(w.id).groupKey] })).filter((r) => r.g);
     const parents = {};
     for (const { w, g } of known) {
       const main = known.find((r) => r.g.repo === g.repo && !r.g.linked);
@@ -390,16 +416,10 @@ export class Spaces {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered() {
-    const f = this.renderFrame;
-    const sp = f?.sp ?? spaces();
-    const ps = f?.ps ?? panes();
-    const keyOf = (w) => f?.checkoutKeyBySpace.get(w.id) ?? checkoutKey(w, ps);
-    const ready = (w) =>
-      this.shown.has(w.id) ||
-      keyOf(w) in this.git ||
-      Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
-    for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[keyOf(w)] ?? null }));
+    const { sp, checkouts } = this.renderFrame ?? this.createFrame();
+    // Show new spaces immediately. Once Git replies, linked checkouts nest
+    // under their main space without blocking navigation.
+    const list = sp.map((w, i) => ({ w, i, g: this.git[checkouts.get(w.id).groupKey] ?? null }));
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
     const out = [];
@@ -417,7 +437,7 @@ export class Spaces {
     // agree and the number keys pick the space the row shows.
     this.nest(sp, out);
     this.track(sp, Date.now());
-    return this.sorted(out.filter((r) => this.shown.has(r.w.id)));
+    return this.sorted(out);
   }
 
   // Move Herdr's spaces so each worktree sits under its main checkout, as
@@ -490,6 +510,13 @@ export class Spaces {
     return Math.max(0, ...(w.tabs ?? []).map((tab) => this.changed[tab.id]?.at ?? 0));
   }
 
+  noteVisit(sp) {
+    const id = sp.find((w) => w.active)?.id;
+    if (!id || this.visits[0] === id) return;
+    this.visits = [id, ...this.visits.filter((v) => v !== id)].slice(0, 500);
+    localStorage.setItem("spaces.visited", JSON.stringify(this.visits));
+  }
+
   // The rows in the picked order. A main space and its worktrees move together, the worktrees
   // still under it in the same order; for Recent the group goes by its latest change. Ties
   // keep Herdr's order. While a row is pressed the order holds still, so the row under the
@@ -507,9 +534,13 @@ export class Spaces {
     }
     const head = (g) => g[0].w.id;
     let keyed;
-    if (this.pressed !== null && this.frozen) {
+    if (this.drag.press && this.frozen) {
       const at = new Map(this.frozen.map((id, n) => [id, n]));
       keyed = groups.map((g) => ({ g, k: at.get(head(g)) ?? at.size }));
+      keyed.sort((a, b) => a.k - b.k);
+    } else if (sort === "visited") {
+      const rank = new Map(this.visits.map((id, i) => [id, i]));
+      keyed = groups.map((g) => ({ g, k: Math.min(...g.map((r) => rank.get(r.w.id) ?? rank.size)) }));
       keyed.sort((a, b) => a.k - b.k);
     } else if (sort === "name") {
       keyed = groups.map((g) => ({ g, k: g[0].w.name }));
@@ -522,15 +553,32 @@ export class Spaces {
     return keyed.flatMap(({ g }) => g);
   }
 
+  // Count pane statuses once, not rows: pin shortcuts and worktree headers
+  // are only alternative ways to reach the same terminals.
+  summary(items, t) {
+    const counts = { blocked: 0, done: 0, working: 0 };
+    for (const { w } of items) {
+      for (const tab of w.tabs) {
+        for (const status of this.renderFrame.statuses.get(tab.id) ?? [tab.status])
+          if (Object.hasOwn(counts, status)) counts[status]++;
+      }
+    }
+    const labels = { blocked: "Needs you", done: "Done", working: "Working" };
+    return Object.keys(counts).filter((s) => counts[s]).map((s) =>
+      div().flex_none().px(3).text_size(TEXT.caption).text_color(t[s])
+        .tooltip(`${labels[s]}: ${counts[s]}`)
+        .child(`${s === "blocked" ? "!" : s === "done" ? "✓" : "↻"}${counts[s]}`),
+    );
+  }
+
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const rows = this.ordered();
     const activeSpace = (this.renderFrame?.sp ?? spaces()).find((w) => w.active);
-    const focusOnly = this.focusOnly && Boolean(activeSpace);
-    // The shown space's group, so the list can scroll to it.
-    this.shownGroup = null;
-    // Focus only: the active space is all that shows, its worktrees with it. Rows come in
-    // families the same way the sort does: a main space, then the worktrees under it.
+    if (this.lastSpace !== activeSpace?.id) this.overrides.clear();
+    this.lastSpace = activeSpace?.id;
+    const frame = this.renderFrame;
+    // Keep families together for sorting, but fold each worktree independently.
     const familiesOf = (list) => {
       const families = [];
       for (const r of list) {
@@ -539,29 +587,43 @@ export class Spaces {
       }
       return families;
     };
-    // `under`, set by the lists view, adds rows beneath a space: its tabs and agents. A family
-    // is one child of the list, so the active one can carry a card around all its rows.
+    // Each row must be a direct child of the scroll area, even inside the
+    // selected card. Keep the card continuous using top/middle/bottom slices.
     const draw = (family) => {
       const active = family.some(({ w }) => w.active);
-      if (focusOnly && !active) return [];
-      const group = collapsed
-        ? this.compact(family[0], t)
-        : v_flex()
+      if (collapsed) {
+        return family.map((r) => {
+          const row = this.compact(r, t);
+          if (r.w.active) this.nav.target = row;
+          return row;
+        });
+      }
+      const items = family.flatMap((r) => {
+        const row = this.row(r, t, r.tree ? family[0].w.id : null);
+        if (r.w.active && !this.nav.target) this.nav.target = row;
+        if (!this.under) return [row];
+        // Only this space's own rows fold. Worktrees are separate family members.
+        const key = `space:${r.w.id}`;
+        const folded = this.isFolded(this.foldedSpaces, key, r.w.active, activeSpace);
+        const header = this.spaceHeader(row, r, key, folded, t);
+        return folded ? [header] : [header, ...this.under(r)];
+      });
+      if (!active) return items;
+      return items.map((row, i) =>
+        this.nav.wrap(
+          row,
+          v_flex()
             .flex_none()
-            .rounded(8)
-            .when(active, (el) =>
-              el.my(4)
-                .pt(2)
-                .pb(5)
-                .pr(5)
-                .bg("#dcecff26")
-                .border_1()
-                .border_color("#e5f1ff42")
-                .shadow_lg(),
-            )
-            .children(family.flatMap((r) => [this.row(r, t), ...(this.under?.(r) ?? [])]));
-      if (active) this.shownGroup = group;
-      return [group];
+            .pr(5)
+            .bg("#dcecff26")
+            .border_l(1)
+            .border_r(1)
+            .border_color("#e5f1ff42")
+            .when(i === 0, (el) => el.mt(4).pt(2).border_t(1).rounded_t(8))
+            .when(i === items.length - 1, (el) => el.mb(4).pb(5).border_b(1).rounded_b(8))
+            .child(row),
+        ),
+      );
     };
     const remote = [
       ...new Set([
@@ -570,7 +632,9 @@ export class Spaces {
         ...Object.keys(this.reconnecting),
       ]),
     ].sort();
+    frame.orderedSpaces = [];
     if (!remote.length) {
+      frame.orderedSpaces = rows.map((r) => r.w);
       return this.machineLoading(null) && !rows.length
         ? [this.loadingRow(null, t, collapsed)]
         : familiesOf(rows).flatMap(draw);
@@ -578,13 +642,13 @@ export class Spaces {
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const active = Boolean(activeSpace) && m === (activeSpace.machine ?? null);
-      const head = this.machineHeader(m, t, collapsed, active, focusOnly, machineNames);
-      // Focus only: another machine is a dim heading, one click away from unfolding it.
-      if (focusOnly && !active) return [head.opacity(0.62)];
+      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      frame.orderedSpaces.push(...mine.map((r) => r.w));
+      const folded = this.isFolded(this.folded, m, active, activeSpace);
+      const head = this.machineHeader(m, t, collapsed, folded, mine);
       const login = this.loginRow(m, t);
       const items = login ? [head, login] : [head];
-      if (!focusOnly && this.folded.has(m)) return items;
-      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      if (folded) return items;
       if (mine.length) return [...items, ...familiesOf(mine).flatMap(draw)];
       const placeholder = this.machineLoading(m)
         ? this.loadingRow(m, t, collapsed)
@@ -595,12 +659,10 @@ export class Spaces {
 
   machineLoading(m) {
     const ms = this.renderFrame?.ms ?? machines();
-    const sp = this.renderFrame?.sp ?? spaces();
     const layout = ms.find((k) => k.name === m)?.layout;
     return (
       layout === "loading" ||
-      (!layout && this.machines.some((k) => k.name === m && k.state === "connected")) ||
-      sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id))
+      (!layout && this.machines.some((k) => k.name === m && k.state === "connected"))
     );
   }
 
@@ -740,7 +802,19 @@ export class Spaces {
     }
   }
 
-  machineHeader(m, t, collapsed, active = false, focusOnly = false, machineNames = []) {
+  isFolded(saved, key, current, active) {
+    if (!this.level || !active) return this.nav.folded(saved, key, current);
+    const limit = saved === this.folded ? 2 : 1;
+    return this.overrides.get(key) ?? (this.level <= limit && !current);
+  }
+
+  toggleFold(saved, key, folded) {
+    this.nav.toggle(saved, key, folded);
+    if (this.level) this.overrides.set(key, !folded);
+    localStorage.setItem(saved === this.folded ? "machines.folded" : "spaces.folded", JSON.stringify([...saved]));
+  }
+
+  machineHeader(m, t, collapsed, folded, mine) {
     const machine = this.machines.find((k) => k.name === m);
     const repair = this.reconnecting[m];
     const connected = !m || machine?.state === "connected";
@@ -762,19 +836,11 @@ export class Spaces {
           run("app.settings", { section: "machines" });
           return;
         }
-        if (focusOnly) {
-          // Unfold this machine: focus only goes off and the others stay folded away.
-          this.focusOnly = false;
-          localStorage.setItem("spaces.focusOnly", "false");
-          this.folded = new Set(machineNames.filter((name) => active || name !== m));
-        } else if (!this.folded.delete(m)) {
-          this.folded.add(m);
-        }
-        localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+        this.toggleFold(this.folded, m, folded);
         cx.notify();
       })
       .child(Icon(m ? "server" : "monitor", 13));
-    if (collapsed) return head;
+    if (collapsed) return head.tooltip(m ?? "This computer").child(div().truncate().child(m?.[0]?.toUpperCase() ?? "L"));
     return head
       .child(
         div()
@@ -826,6 +892,7 @@ export class Spaces {
             .child("⚠"),
         ),
       )
+      .when(folded, (el) => el.children(this.summary(mine, t)))
       .when(connected, (el) => el.child(this.machineAddButton(m, t)))
       .child(
         div()
@@ -834,12 +901,13 @@ export class Spaces {
           .flex_none()
           .bg(connected ? t.ansi2 : t.dim),
       )
-      .child(Icon(`chevron-${(focusOnly ? !active : this.folded.has(m)) ? "right" : "down"}`, 11));
+      .child(Icon(`chevron-${folded ? "right" : "down"}`, 11));
   }
 
   machineAddButton(m, t) {
     return div()
       .id(`machine-add-${m ?? "local"}`)
+      .tooltip(`New space on ${m ?? "this computer"}`)
       .flex_none()
       .px(4)
       .rounded(4)
@@ -856,9 +924,9 @@ export class Spaces {
   // The right end of a name row: the branch unless it's the usual one or repeats the
   // name, and on the selected space how far it is from its remote.
   // The branch, quietly beside the name. main, master and the space's own name go without saying.
-  branchName(g, name, t) {
-    const branch = g?.branch === "(detached)" ? "detached" : (g?.branch ?? "detached");
-    const shown = g && !USUAL_BRANCHES.has(branch) && branch !== name;
+  branchName(value, name, t) {
+    const branch = value === "(detached)" ? "detached" : value;
+    const shown = branch && !USUAL_BRANCHES.has(branch) && branch !== name;
     return div()
       .flex_1()
       .min_w(0)
@@ -871,6 +939,7 @@ export class Spaces {
   // At the right: the checkout's pull request, and ahead/behind on the selected space.
   gitTail(g, active, t, w) {
     const pr = w ? this.prBadge(w, t) : null;
+    const error = w && this.checkoutStatus(w)?.error;
     return h_flex()
       .flex_none()
       .gap(5)
@@ -878,66 +947,42 @@ export class Spaces {
       .text_size(TEXT.label)
       .text_color(t.dim)
       .when(Boolean(pr), (el) => el.child(pr))
+      .when(error, (el) => el.child(
+        div().text_color(t.blocked).tooltip(`${pr ? "PR may be stale" : "PR unavailable"}: ${error}`).child("!"),
+      ))
       .when(active && g?.ahead > 0, (el) => el.child(Badge(`\u2191${g.ahead}`)))
       .when(active && g?.behind > 0, (el) => el.child(Badge(`\u2193${g.behind}`)));
   }
 
-  // The branch and PR must describe the same checkout: the space's first
-  // terminal, matching Herdr's space naming and worktree grouping semantics.
+  // Ignore PR data left behind by a previous directory or branch.
   checkoutStatus(w) {
-    const f = this.renderFrame;
-    if (f) {
-      if (f.statusBySpace.has(w.id)) return f.statusBySpace.get(w.id);
-      const folder = f.folderBySpace.get(w.id) ?? w.folder;
-      const branch = f.branchBySpace.get(w.id);
-      const status = this.prObserver.entries.get(prPlaceKey(w.machine, folder));
-      const out = status?.branch === branch ? status : null;
-      f.statusBySpace.set(w.id, out);
-      return out;
-    }
-    const ps = panes();
-    const folder = spaceFolder(w, ps);
-    const tabs = new Set((w.tabs ?? []).map((tab) => tab.id));
-    const branch =
-      ps.find((pane) => tabs.has(pane.tab) && pane.cwd === folder)?.branch ??
-      this.git[prPlaceKey(w.machine, folder)]?.branch;
-    const status = this.prObserver.entries.get(prPlaceKey(w.machine, folder));
-    return status?.branch === branch ? status : null;
+    const frame = this.renderFrame ?? this.createFrame();
+    const checkout = frame.checkouts.get(w.id);
+    if (!checkout) return null;
+    const status = this.prObserver.entries.get(checkout.key);
+    return status && status.branch === checkout.branch ? status : null;
   }
 
   checkoutPRs(w) {
     return this.checkoutStatus(w)?.prs ?? [];
   }
 
-  // Keep ordinary clicks available to the enclosing space row. Modified link
-  // presses must stop both mouse events: the row selects on mouse-up, not click.
-  isPRLinkClick(event) {
-    return window().platform === "macos"
-      ? Boolean(event.modifiers?.platform)
-      : Boolean(event.modifiers?.control || event.modifiers?.platform);
-  }
-
+  // Isolate both mouse events: the enclosing row selects on release.
   prNumber(w, pr, status) {
     const url = pr.url || `https://github.com/${pr.repository}/pull/${pr.number}`;
-    const shortcut = window().platform === "macos" ? "Cmd" : "Ctrl";
     return div()
       .id(`space-pr-link-${w.id}-${pr.repository}-${pr.number}`)
       .text_size(TEXT.caption)
       .cursor_pointer()
       .tooltip(
-        `${pr.repository}#${pr.number} · ${status.label}\n${pr.title}\n${url}\n${shortcut}-click to open`,
+        `${pr.repository}#${pr.number} · ${status.label}\n${pr.title}\n${url}\nClick to open`,
       )
-      .on_mouse_down("left", (event, cx) => {
-        if (!this.isPRLinkClick(event)) return;
+      .on_mouse_down("left", (_event, cx) => {
         cx.stop_propagation();
-        this.pressed = null;
-        this.over = null;
+        this.drag.cancel(cx);
       })
-      .on_mouse_up("left", (event, cx) => {
-        if (this.isPRLinkClick(event)) cx.stop_propagation();
-      })
-      .on_click((event, cx) => {
-        if (!this.isPRLinkClick(event)) return;
+      .on_mouse_up("left", (_event, cx) => cx.stop_propagation())
+      .on_click((_event, cx) => {
         cx.stop_propagation();
         cx.open_url(url);
       })
@@ -978,99 +1023,72 @@ export class Spaces {
     return badge;
   }
 
-  // Under the row only when the PR lookup failed; the PR itself sits at the row's right.
-  prLine(w, t, tree) {
-    const status = this.checkoutStatus(w);
-    return h_flex()
-      .id(`space-pr-line-${w.id}`)
-      .h(20)
-      .pl(tree ? 44 : 27)
-      .items_center()
-      .tooltip(`PR refresh failed: ${status.error}`)
-      .child(
-        div()
-          .text_size(TEXT.caption)
-          .text_color(t.dim)
-          .child(status.prs.length ? "PR may be stale" : "PR unavailable"),
-      );
-  }
   // ── Expanded/compact rows and sidebar rendering ──────────────────────────
 
-  row({ w, i, g, tree }, t) {
-    const status = this.checkoutStatus(w);
-    const hasPRLine = Boolean(status?.error);
+  row({ w, tree }, t, parent) {
     const row = v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .h(rowHeight({ tree }) + (hasPRLine ? 22 : 0))
+      .h(rowHeight({ tree }))
       .flex_none()
       .justify_center()
       .rounded(8)
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .when((this.renderFrame?.sort ?? spaceSortOf()).id === "manual" && this.pressed === w.id && this.over !== w.id, (el) =>
-        el.opacity(0.5),
-      )
       .on_mouse_down("right", () => this.menu(w))
-      .child(this.rowTitle(w, g, tree, t))
-      .when(hasPRLine, (el) => el.child(this.prLine(w, t, Boolean(tree))));
-    if (this.pressed !== null && this.over === w.id && this.pressed !== w.id)
-      row.child(this.dropLine(w, t));
-    const dragged = this.withDragging(row, w);
-    // Nested under the lists view, a worktree hangs from its main space's line.
-    if (!(tree && this.under)) return dragged;
-    return h_flex().child(Rail(tree.startsWith("└") ? "└" : "├", 14)).child(dragged.flex_1().min_w(0));
+      .child(this.rowTitle(w, tree, t));
+    const dragged = this.drag.attach(row, w, parent, this.renderFrame.sp, t);
+    return dragged;
   }
 
-  // Where the dragged space would land.
-  dropLine(w, t) {
-    const sp = this.renderFrame?.sp ?? spaces();
-    const from = sp.findIndex((s) => s.id === this.pressed);
-    const to = sp.findIndex((s) => s.id === w.id);
-    return div()
-      .absolute()
-      .left(0)
-      .right(0)
-      .h(2)
-      .bg(t.accent)
-      .when(from < to, (line) => line.bottom(0))
-      .when(from > to, (line) => line.top(0));
-  }
-
-  // Press to select or start a drag; spaces only move within their machine.
-  // The space's id is kept, not its place: the list may change under the press.
-  withDragging(row, w) {
-    return row
-      .on_mouse_down("left", () => {
-        this.pressed = w.id;
-        this.over = w.id;
-      })
-      .on_mouse_move((_e, cx) => {
-        const source = spaces().find((s) => s.id === this.pressed);
-        // Only Herdr's own order can be dragged; a sorted list would put it back.
-        const manual = spaceSortOf().id === "manual";
-        const over = manual && source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
-        if (this.pressed !== null && this.over !== over) {
-          this.over = over;
-          cx.notify();
-        }
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        if (from !== null && over === w.id && from !== w.id) {
-          // Herdr's own place of the target, not the row's: a worktree hangs
-          // under its main space in the list, but keeps its own place in Herdr.
-          const index = spaces().findIndex((s) => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
+  // Controls are siblings, not children of the drag target: neither mouse-down
+  // nor mouse-up on them can select or reorder a space.
+  spaceHeader(row, { w, tree }, key, folded, t) {
+    const header = h_flex()
+      .id(`space-header-${w.id}`)
+      .flex_none()
+      .items_center()
+      .on_hover((inside, cx) => {
+        if (inside) this.hoveredSpace = w.id;
+        else if (this.hoveredSpace === w.id) this.hoveredSpace = null;
         cx.notify();
-      });
+      })
+      .when(tree, (el) => el.child(Rail(tree.startsWith("└") ? "└" : "├", 14)))
+      .child(
+        IconButton({
+          id: `space-fold-${w.id}`,
+          icon: folded ? "chevron-right" : "chevron-down",
+          iconSize: 12,
+          muted: true,
+          label: folded ? "Show tabs" : "Hide tabs",
+          onClick: (cx) => {
+            this.toggleFold(this.foldedSpaces, key, folded);
+            cx.notify();
+          },
+        }).w(18),
+      )
+      .child(row.flex_1().min_w(0))
+      .when(folded, (el) => el.children(this.summary([{ w }], t)))
+      .when(this.hoveredSpace === w.id && !this.drag.press, (el) =>
+        el.child(IconButton({
+          id: `space-tab-new-${w.id}`,
+          icon: "plus",
+          label: `New tab in ${w.name}`,
+          onClick: () => run("tab.new", { space: w.id }),
+        })),
+      );
+    return this.nav.wrap(row, header);
   }
 
-  rowTitle(w, g, tree, t) {
+  rowTitle(w, tree, t) {
+    const { key, folder, branch } = this.renderFrame.checkouts.get(w.id);
+    // While Git catches up, show the live branch without stale ahead/behind counts.
+    const cached = this.git[key];
+    const g = cached?.branch === branch ? cached : null;
+    const local = !w.machine && this.home && folder.startsWith(this.home + "/");
+    const path = local ? folder.slice(this.home.length + 1) : folder;
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    const short = parts.length > 2 ? "…/" + parts.slice(-2).join("/") : local ? "~/" + path : path;
     return h_flex()
       .gap(9)
       .items_center()
@@ -1079,7 +1097,11 @@ export class Spaces {
       .child(
         div().flex_initial().min_w(48).truncate().tooltip(w.name).text_color(t.foreground).child(w.name),
       )
-      .child(this.branchName(g, w.name, t))
+      .when(folder, (el) => el.child(
+        div().id(`space-path-${w.id}`).flex_initial().min_w(0).truncate()
+          .text_size(TEXT.caption).text_color(t.dim).tooltip(folder).child(short),
+      ))
+      .child(this.branchName(branch, w.name, t))
       .child(this.gitTail(g, w.active, t, w));
   }
 
@@ -1099,24 +1121,27 @@ export class Spaces {
       .child([...w.name][0]?.toUpperCase() ?? "?");
   }
 
-  compact({ w, i }, t) {
-    const badge = this.prBadge(w, t, true);
+  compact({ w, i, tree }, t) {
+    const wide = (this.width ?? 76) >= 70;
+    const badge = wide && (!w.status || w.status === "idle") ? this.prBadge(w, t, true) : null;
     return h_flex()
       .id(`space-${w.id}`)
+      .tooltip(`${i + 1} · ${w.name}${tree ? " · Worktree" : ""}${w.status ? " · " + w.status : ""}`)
+      .on_mouse_down("right", () => this.menu(w))
       .h(26)
       .flex_none()
       .justify_center()
       .gap(4)
       .when(w.active, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
-      .on_click(() => run("space.select", { id: w.id }))
-      .child(
-        div()
-          .text_color(w.active ? t.foreground : t.muted)
-          .child(String(i + 1)),
-      )
+      .on_click(() => {
+        this.nav.clicked({ space: w.id });
+        run("space.select", { id: w.id });
+      })
+      .child(tree ? Icon("branch", 13).text_color(t.muted) : this.avatar(w, t))
+      .when(wide, (el) => el.child(div().text_size(TEXT.caption).child(String(i + 1))))
       .when(Boolean(badge), (el) => el.child(badge))
-      .when(!badge, (el) => el.child(div().text_color(tone(t, w.status)).child(glyph(w.status))));
+      .when(!badge && Boolean(w.status), (el) => el.child(div().text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
   // Share avatar colors with Herdr's own space menus. Do this during data
@@ -1145,39 +1170,37 @@ export class Spaces {
   createFrame(seed = {}) {
     const sp = seed.sp ?? spaces();
     const ps = seed.ps ?? panes();
-    const spaceByTab = new Map();
-    for (const w of sp) {
-      for (const tab of w.tabs ?? []) spaceByTab.set(tab.id, w.id);
-    }
-    const firstPaneBySpace = new Map();
+    const focus = seed.focus ?? focused();
+    const bySpace = spacePanes(sp, ps, focus);
+    const statuses = new Map();
     for (const p of ps) {
-      if (!p.cwd) continue;
-      const sid = spaceByTab.get(p.tab);
-      if (sid !== undefined && !firstPaneBySpace.has(sid)) firstPaneBySpace.set(sid, p);
+      if (p.status) {
+        if (!statuses.has(p.tab)) statuses.set(p.tab, []);
+        statuses.get(p.tab).push(p.status);
+      }
     }
-    const folderBySpace = new Map();
-    const branchBySpace = new Map();
-    const checkoutKeyBySpace = new Map();
+    const checkouts = new Map();
     for (const w of sp) {
-      const firstPane = firstPaneBySpace.get(w.id);
-      const folder = firstPane?.cwd || w.folder;
-      folderBySpace.set(w.id, folder);
-      branchBySpace.set(
-        w.id,
-        firstPane?.branch ?? this.git[prPlaceKey(w.machine, folder)]?.branch,
-      );
-      checkoutKeyBySpace.set(w.id, JSON.stringify([w.machine ?? null, folder]));
+      const { first, selected, focused } = bySpace.get(w.id);
+      const pane = focused ?? selected ?? first;
+      const folder = pane?.cwd || w.folder || "";
+      const key = prPlaceKey(w.machine, folder);
+      checkouts.set(w.id, {
+        key,
+        groupKey: prPlaceKey(w.machine, first?.cwd || folder),
+        folder,
+        branch: pane?.branch ?? this.git[key]?.branch,
+      });
     }
     return {
       sp,
       ps,
+      focus,
       ms: machines(),
       sort: spaceSortOf(),
       colors: shared("space.colors") ?? {},
-      folderBySpace,
-      branchBySpace,
-      checkoutKeyBySpace,
-      statusBySpace: new Map(),
+      checkouts,
+      statuses,
     };
   }
 
@@ -1209,16 +1232,16 @@ export class Spaces {
   }
 
   resized(size, cx) {
-    const wasCollapsed = (this.width ?? Infinity) < 160;
+    const before = this.width ?? Infinity;
     this.width = size.width;
-    if (wasCollapsed !== this.width < 160) cx.notify();
+    if ([58, 70, 160].some((limit) => (before < limit) !== (this.width < limit))) cx.notify();
   }
 
   newSpaceButton() {
     return IconButton({
       id: "space-new",
       icon: "plus",
-      label: "New space",
+      label: "New space on current machine",
       iconSize: 14,
       muted: true,
       onClick: () => run("space.new"),
@@ -1230,30 +1253,29 @@ export class Spaces {
     return h_flex()
       .gap(2)
       .items_center()
-      .child(this.focusOnlyButton())
+      .when(!collapsed || this.width >= 58, (el) => el.child(this.focusOnlyButton()))
       .when(!collapsed, (el) => el.child(this.sortMenu()))
       .child(this.newSpaceButton());
   }
 
   // One workspace at a time: the other machines and their spaces fold to a heading.
   focusOnlyButton() {
+    const labels = ["手动布局", "聚焦当前项目", "展开当前机器", "全部展开"];
+    const next = this.level % 3 + 1;
     return IconButton({
       id: "spaces-focus-only",
-      icon: "crosshair",
-      label: this.focusOnly ? "展开所有机器和项目" : "仅显示当前工作区",
+      icon: ["crosshair", "crosshair", "server", "chevron-down"][this.level],
+      label: `${labels[this.level]} · 点击${labels[next]}`,
       iconSize: 14,
-      muted: !this.focusOnly,
+      muted: !this.level,
       onClick: (cx) => {
-        this.focusOnly = !this.focusOnly;
-        localStorage.setItem("spaces.focusOnly", String(this.focusOnly));
-        if (!this.focusOnly) {
-          this.folded.clear();
-          localStorage.setItem("machines.folded", "[]");
-        }
-        this.revealing = true;
+        this.level = next;
+        localStorage.setItem("spaces.focusLevel", String(next));
+        this.overrides.clear();
+        this.nav.pending = true;
         cx.notify();
       },
-    }).when(this.focusOnly, (el) => el.text_color(theme().accent));
+    }).when(this.level, (el) => el.text_color(theme().accent));
   }
 
   sortMenu() {
@@ -1295,8 +1317,8 @@ export class Spaces {
   header(t, collapsed) {
     return h_flex()
       .h(31)
-      .pl(16)
-      .pr(10)
+      .pl(collapsed ? 2 : 16)
+      .pr(collapsed ? 2 : 10)
       .items_center()
       .justify_between()
       .text_size(TEXT.label)
@@ -1306,47 +1328,24 @@ export class Spaces {
   }
 
   renderBody(t, collapsed) {
+    this.noteVisit(this.renderFrame.sp);
+    this.nav.begin(this.renderFrame.focus, collapsed ? "rail" : "spaces");
     const rows = [...(this.above?.() ?? []), ...this.grouped(t, collapsed)];
-    this.revealShown(rows);
-    return v_flex()
+    this.nav.reveal(rows);
+    const list = v_flex()
       .id("spaces-list")
       .flex_1()
       .min_h(0)
-      .px(8)
+      .px(collapsed ? 2 : 8)
       .pb(14)
       .overflow_y_scrollbar()
       .mode("always")
-      .on_mouse_down("left", () => {
-        this.clickedAt = Date.now();
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        this.pressed = null;
-        cx.notify();
-      })
-      .track_scroll(this.listScroll)
+      .track_scroll(this.nav.scroll)
       .children(rows);
+    return this.drag.watch(list);
   }
 
   body(t, collapsed, frame = null) {
     return this.withFrame(() => this.renderBody(t, collapsed), frame);
-  }
-
-  // Once per change of the shown space, as from a key: scroll its group (its row, then its tabs
-  // and agents) into view. The host scrolls as little as it can, so a group above lands with
-  // the space's row at the top and one below with its last row at the bottom; a group already
-  // on screen stays put. A change from a press in the list doesn't scroll. A space that isn't
-  // listed, as in a folded machine, waits until it is.
-  revealShown(rows) {
-    const sp = this.renderFrame?.sp ?? spaces();
-    const shown = sp.find((s) => s.active)?.id ?? null;
-    if (shown !== this.lastShown) {
-      this.lastShown = shown;
-      this.revealing = shown !== null && Date.now() - this.clickedAt > CLICK_MS;
-    }
-    if (!this.revealing || !this.shownGroup) return;
-    const at = rows.indexOf(this.shownGroup);
-    if (at === -1) return;
-    this.revealing = false;
-    this.listScroll.scroll_to_item(at);
   }
 }
