@@ -60,7 +60,6 @@
       },
       "min": 44,
       "max": 480,
-      "background": "chrome",
       "resizable": false
     },
     {
@@ -115,17 +114,19 @@
                     "height": 30,
                     "position": "top"
                   },
-                  "background": "background",
+                  "background": "#00000000",
                   "border": {
                     "width": 1,
                     "color": "border"
                   },
                   "focus": {
-                    "width": 1,
+                    "width": 2,
                     "color": "accent"
                   },
-                  "radius": 10,
-                  "gap": 8,
+                  "focus_lone": true,
+                  "veil": 0.05,
+                  "radius": 8,
+                  "gap": 4,
                   "lone": true
                 }
               }
@@ -164,8 +165,8 @@
               "hidden": true
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "padding": 4,
+          "gap": 4
         },
         {
           "id": "status",
@@ -224,5 +225,11 @@
       }
     }
   ],
-  "terminal_menu": "chat-menu"
+  "terminal_menu": "chat-menu",
+  "window_blur": true,
+  "terminal_opacity": 0.68,
+  "theme": {
+    "light": "personal-glass-light",
+    "dark": "personal-glass-dark"
+  }
 }
